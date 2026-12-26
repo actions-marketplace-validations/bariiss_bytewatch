@@ -67,7 +67,9 @@ sudo setcap cap_net_raw,cap_dac_read_search,cap_sys_ptrace+ep "$(readlink -f "$(
 
 `cap_net_raw` reads packet headers; the other two find out which app owns a
 connection when it belongs to another user. Only the measuring threads use these
-rights; the window runs without them. Repeat this after each update.
+rights; the window runs without them. On a shared computer, keep in mind that
+everyone who can run this file can then see which apps use the network. Repeat
+the command after each update.
 
 ## Good to know
 
