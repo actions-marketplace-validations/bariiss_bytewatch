@@ -113,7 +113,10 @@ impl Shared {
     /// Looks up the owner of a new connection right away: it may be closed
     /// again before the next sample.
     fn resolve_new_ports(&self) {
-        const PAUSE: Duration = Duration::from_millis(250);
+        // Resting four times as long as a lookup takes limits it to a fifth of
+        // one core, yet keeps up with connections that last a few milliseconds.
+        const REST: u32 = 4;
+        const SHORTEST: Duration = Duration::from_millis(10);
         loop {
             let mut state = self
                 .wake_resolver
@@ -121,8 +124,9 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner);
             state.lookup_wanted = false;
             drop(state);
+            let started = Instant::now();
             self.resolve();
-            thread::sleep(PAUSE);
+            thread::sleep((started.elapsed() * REST).max(SHORTEST));
         }
     }
 
