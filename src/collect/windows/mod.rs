@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -24,6 +25,9 @@ const KERNEL_NETWORK: Guid =
 const KERNEL_PROCESS: Guid =
     Guid(0x22fb_2cd6, 0x0e7b, 0x422b, [0xa0, 0xc7, 0x2f, 0xad, 0x1f, 0xd0, 0xe7, 0x16]);
 
+/// Microsoft-Windows-DNS-Client, {1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}
+const DNS_CLIENT: Guid = Guid(0x1c95_126e, 0x7eea, 0x49a9, [0xa3, 0xfe, 0xa3, 0x78, 0xb0, 0x3d, 0xdb, 0x4d]);
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid(u32, u16, u16, [u8; 8]);
@@ -32,6 +36,7 @@ struct Guid(u32, u16, u16, [u8; 8]);
 unsafe extern "system" {
     fn StartTraceW(session: *mut u64, name: *const u16, properties: *mut c_void) -> u32;
     fn ControlTraceW(session: u64, name: *const u16, properties: *mut c_void, control: u32) -> u32;
+    fn QueryAllTracesW(sessions: *const *mut c_void, len: u32, count: *mut u32) -> u32;
     fn EnableTraceEx2(
         session: u64,
         provider: *const Guid,
@@ -85,6 +90,8 @@ struct Events {
     /// program may be gone before anyone could ask Windows about it.
     started: HashMap<u32, Process>,
     ended: Vec<u32>,
+    /// Names that programs looked up.
+    sites: Vec<(IpAddr, String)>,
 }
 
 static EVENTS: LazyLock<Mutex<Events>> = LazyLock::new(Mutex::default);
@@ -96,9 +103,10 @@ fn events() -> MutexGuard<'static, Events> {
 mod tcp;
 
 pub struct Collector {
-    /// Windows error code when the event session could not be started.
-    session: Result<(), u32>,
-    interfaces: Counters<AdapterKey>,
+    /// Whether the event session is still open, or the Windows error code when
+    /// it could not be started.
+    session: Result<Arc<AtomicBool>, u32>,
+    interfaces: Counters,
     started: HashMap<u32, Process>,
     owners: Owners,
     /// Processes that ended before the previous sample.
@@ -121,12 +129,17 @@ impl Collector {
     }
 
     pub fn sample(&mut self) -> Reading {
-        let (traffic, ended) = {
+        let (traffic, ended, sites) = {
             let mut events = events();
             self.started.extend(events.started.drain());
-            (std::mem::take(&mut events.traffic), std::mem::take(&mut events.ended))
+            let events = &mut *events;
+            (
+                std::mem::take(&mut events.traffic),
+                std::mem::take(&mut events.ended),
+                std::mem::take(&mut events.sites),
+            )
         };
-        let paths = if self.session.is_ok() { self.paths.sample() } else { HashMap::new() };
+        let paths = if self.sees_apps() { self.paths.sample() } else { HashMap::new() };
         let apps = traffic
             .into_iter()
             .map(|((pid, remote), traffic)| {
@@ -146,44 +159,68 @@ impl Collector {
             self.started.remove(&pid);
             self.owners.forget(pid);
         }
-        let mut total = Traffic::default();
-        for (adapter, now) in physical_interfaces() {
-            total += self.interfaces.delta(adapter, now);
-        }
+        let hex = |key: AdapterKey| format!("{:016x}", u64::from_be_bytes(key));
+        let interfaces: Vec<_> =
+            physical_interfaces().into_iter().map(|(key, now)| (hex(key), now)).collect();
+        let total = self.interfaces.total(&interfaces);
         // Events arrive up to a second after the interface counters, so a gap
         // between the two is only meaningful when there are no events at all.
-        Reading { total, apps, complete: self.session.is_ok() }
+        Reading { total, apps, complete: self.sees_apps(), interfaces, sites }
     }
 
+    /// Other programs can end the session, and then no more events arrive.
     pub fn sees_apps(&self) -> bool {
-        self.session.is_ok()
+        self.session.as_ref().is_ok_and(|open| open.load(Ordering::Relaxed))
     }
 
     pub fn notice(&self) -> Option<Notice> {
         match self.session {
-            Ok(()) => None,
-            Err(ERROR_ACCESS_DENIED) => Some(Notice {
-                text: "Windows shows per-app traffic to administrators only.",
-                action: Some("Restart as administrator"),
-            }),
-            Err(_) => Some(Notice {
-                text: "Windows did not start the network event session. Showing totals only.",
-                action: None,
-            }),
+            Ok(_) if self.sees_apps() => None,
+            Err(ERROR_ACCESS_DENIED) => Some(Notice::WindowsNeedsAdmin),
+            _ => Some(Notice::WindowsTotalsOnly),
         }
     }
 }
 
 /// Ends the event session, which would otherwise outlive the process.
 pub fn shutdown() {
+    stop_session(std::process::id());
+}
+
+fn stop_session(pid: u32) {
     let mut properties = SessionProperties::new();
-    let name = session_name();
+    let name = session_name(pid);
     // SAFETY: valid name and a correctly sized properties buffer.
     unsafe { ControlTraceW(0, name.as_ptr(), properties.as_mut_ptr(), EVENT_TRACE_CONTROL_STOP) };
 }
 
-fn session_name() -> Vec<u16> {
-    "Bytewatch\0".encode_utf16().collect()
+const SESSION_PREFIX: &str = "Bytewatch-";
+
+/// Each process has its own session, so that the window and `bytewatch run` can
+/// measure at the same time.
+fn session_name(pid: u32) -> Vec<u16> {
+    format!("{SESSION_PREFIX}{pid}\0").encode_utf16().collect()
+}
+
+/// Ends sessions whose process crashed. Windows only allows a few.
+fn stop_abandoned_sessions() {
+    for pid in session_owners() {
+        if process(pid).is_none() {
+            stop_session(pid);
+        }
+    }
+}
+
+/// Process ids of all Bytewatch sessions.
+fn session_owners() -> Vec<u32> {
+    const MOST: usize = 64;
+    let mut sessions: Vec<_> = (0..MOST).map(|_| SessionProperties::for_query()).collect();
+    let pointers: Vec<_> = sessions.iter_mut().map(SessionProperties::as_mut_ptr).collect();
+    let mut count = 0;
+    // SAFETY: `pointers` lead to `MOST` buffers which say how large they are.
+    // Names that do not fit are left out.
+    unsafe { QueryAllTracesW(pointers.as_ptr(), MOST as u32, &mut count) };
+    sessions.iter().take(count as usize).filter_map(SessionProperties::owner).collect()
 }
 
 /// `EVENT_TRACE_PROPERTIES` (120 bytes) followed by room for the session name.
@@ -192,7 +229,10 @@ struct SessionProperties([u8; Self::SIZE]);
 
 impl SessionProperties {
     const HEADER: usize = 120;
-    const SIZE: usize = Self::HEADER + 256;
+    /// `QueryAllTracesW` writes a name and the path of a log file, which both
+    /// have up to 1024 characters.
+    const NAME: usize = 2048;
+    const SIZE: usize = Self::HEADER + 2 * Self::NAME;
 
     fn new() -> Self {
         const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
@@ -211,6 +251,22 @@ impl SessionProperties {
         this
     }
 
+    /// Leaves room for the path of a log file, which other sessions have.
+    fn for_query() -> Self {
+        let mut this = Self::new();
+        let at = (Self::HEADER + Self::NAME) as u32;
+        this.0[112..116].copy_from_slice(&at.to_ne_bytes()); // LogFileNameOffset
+        this
+    }
+
+    /// The process that a session of ours belongs to.
+    fn owner(&self) -> Option<u32> {
+        let (name, _) = self.0[Self::HEADER..][..Self::NAME].as_chunks();
+        let name = name.iter().map(|unit| u16::from_ne_bytes(*unit)).take_while(|unit| *unit != 0);
+        let name = String::from_utf16(&name.collect::<Vec<_>>()).ok()?;
+        name.strip_prefix(SESSION_PREFIX)?.parse().ok()
+    }
+
     fn as_mut_ptr(&mut self) -> *mut c_void {
         self.0.as_mut_ptr().cast()
     }
@@ -220,7 +276,7 @@ impl SessionProperties {
 #[repr(C, align(8))]
 struct LogFile([u8; 448]);
 
-fn start_session() -> Result<(), u32> {
+fn start_session() -> Result<Arc<AtomicBool>, u32> {
     const ENABLE_PROVIDER: u32 = 1;
     const LEVEL_INFORMATION: u8 = 4;
     const IPV4_AND_IPV6: u64 = 0x10 | 0x20;
@@ -228,8 +284,9 @@ fn start_session() -> Result<(), u32> {
     const INVALID_TRACE: u64 = u64::MAX;
     const REAL_TIME_EVENT_RECORDS: u32 = 0x100 | 0x1000_0000;
 
-    shutdown(); // A crashed instance may have left its session behind.
-    let mut name = session_name();
+    stop_abandoned_sessions();
+    shutdown(); // In case that a crashed process had the same id.
+    let mut name = session_name(std::process::id());
     let mut session = 0u64;
     let mut properties = SessionProperties::new();
     // SAFETY: valid name, output handle and properties buffer.
@@ -245,6 +302,8 @@ fn start_session() -> Result<(), u32> {
     };
     // Without process events only the names of very short programs are lost.
     enable(&KERNEL_PROCESS, PROCESSES);
+    // Without these only the names of sites are missing.
+    enable(&DNS_CLIENT, 0);
     let status = enable(&KERNEL_NETWORK, IPV4_AND_IPV6);
     if status != 0 {
         shutdown();
@@ -264,9 +323,14 @@ fn start_session() -> Result<(), u32> {
         return Err(error.cast_unsigned());
     }
     // `ProcessTrace` blocks and calls `on_event` until the session ends.
-    // SAFETY: `trace` is a valid handle owned by the new thread.
-    std::thread::spawn(move || unsafe { ProcessTrace(&trace, 1, null(), null()) });
-    Ok(())
+    let open = Arc::new(AtomicBool::new(true));
+    let is_open = Arc::clone(&open);
+    std::thread::spawn(move || {
+        // SAFETY: `trace` is a valid handle owned by this thread.
+        unsafe { ProcessTrace(&trace, 1, null(), null()) };
+        open.store(false, Ordering::Relaxed);
+    });
+    Ok(is_open)
 }
 
 /// Receives one `EVENT_RECORD`.
@@ -296,6 +360,13 @@ unsafe extern "system" fn on_event(record: *const u8) {
         if let Some((pid, remote, traffic)) = transfer(id, data) {
             *events().traffic.entry((pid, remote)).or_default() += traffic;
         }
+    } else if provider == DNS_CLIENT {
+        const FINISHED: u16 = 3008;
+        if id == FINISHED
+            && let Some((name, addresses)) = finished_lookup(data)
+        {
+            events().sites.extend(addresses.into_iter().map(|address| (address, name.clone())));
+        }
     } else if provider == KERNEL_PROCESS {
         const STARTED: u16 = 1;
         const ENDED: u16 = 2;
@@ -319,6 +390,25 @@ fn image_path(data: &[u8]) -> Option<String> {
     let start = data.windows(prefix.len()).position(|window| window == prefix)?;
     let units = data[start..].as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
     Some(char::decode_utf16(units.take_while(|unit| *unit != 0)).map(|c| c.unwrap_or('\u{fffd}')).collect())
+}
+
+/// Reads the event of a finished DNS lookup: the name, its type (u32), options
+/// (u64), an error code (u32), and the answers as text, such as
+/// "type:  5 www.example.com;93.184.216.34;".
+fn finished_lookup(data: &[u8]) -> Option<(String, Vec<IpAddr>)> {
+    const NAME_SERVICES: [u32; 2] = [1, 28]; // IPv4 and IPv6 addresses
+    let text = |data: &[u8]| {
+        let units = data.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
+        let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
+        (String::from_utf16_lossy(&units), units.len() * 2 + 2)
+    };
+    let (name, end) = text(data);
+    if !NAME_SERVICES.contains(&u32_at(data, end)?) || u32_at(data, end + 12)? != 0 {
+        return None;
+    }
+    let (answers, _) = text(data.get(end + 16..)?);
+    let addresses = answers.split(';').filter_map(|answer| answer.trim().parse::<IpAddr>().ok());
+    Some((super::clean_name(&name)?, addresses.map(|address| address.to_canonical()).collect()))
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -494,6 +584,16 @@ fn physical_interfaces() -> HashMap<AdapterKey, Traffic> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sessions_know_their_process() {
+        let mut session = SessionProperties::new();
+        assert_eq!(session.owner(), None);
+        for (at, unit) in session_name(4321).iter().enumerate() {
+            session.0[SessionProperties::HEADER + 2 * at..][..2].copy_from_slice(&unit.to_ne_bytes());
+        }
+        assert_eq!(session.owner(), Some(4321));
+    }
+
     fn event(pid: u32, size: u32, remote: &[u8], local: &[u8]) -> Vec<u8> {
         [&pid.to_ne_bytes(), &size.to_ne_bytes(), remote, local, &[1, 187, 200, 0]].concat()
     }
@@ -532,6 +632,25 @@ mod tests {
             assert_eq!(image_path(&data).as_deref(), Some(path));
         }
         assert_eq!(image_path(&[0; 64]), None);
+    }
+
+    #[test]
+    fn reads_finished_lookups() {
+        let event = |kind: u32, status: u32| {
+            let text = |text: &str| -> Vec<u8> {
+                text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+            };
+            let mut data = text("www.Example.com");
+            data.extend(kind.to_ne_bytes().into_iter().chain([0; 8]).chain(status.to_ne_bytes()));
+            data.extend(text("type:  5 cdn.example.net;::ffff:192.0.2.7;2001:db8::1;"));
+            data
+        };
+        let (name, addresses) = finished_lookup(&event(28, 0)).unwrap();
+        assert_eq!(name, "www.example.com");
+        assert_eq!(addresses, [IpAddr::from([192, 0, 2, 7]), "2001:db8::1".parse().unwrap()]);
+        assert_eq!(finished_lookup(&event(12, 0)), None);
+        assert_eq!(finished_lookup(&event(1, 9003)), None);
+        assert_eq!(finished_lookup(&event(1, 0)[..36]), None);
     }
 
     #[test]
