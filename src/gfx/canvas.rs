@@ -376,7 +376,7 @@ pub fn smooth(points: &[Point]) -> Vec<Point> {
 }
 
 fn circle((cx, cy): Point, radius: f32) -> Vec<Point> {
-    let steps = if radius > 3.0 { 32 } else { 12 };
+    let steps = (radius.sqrt() * 8.0).clamp(12.0, 160.0) as usize;
     (0..steps)
         .map(|i| {
             let angle = i as f32 / steps as f32 * TAU;
