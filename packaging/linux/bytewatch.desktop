@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Bytewatch
+Comment=See which apps are using your network, live
+Exec=bytewatch
+Icon=bytewatch
+Terminal=false
+Categories=System;Monitor;Network;
+StartupWMClass=bytewatch

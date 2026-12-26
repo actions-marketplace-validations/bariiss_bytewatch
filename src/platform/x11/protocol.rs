@@ -1,0 +1,356 @@
+//! The part of the X11 wire protocol Bytewatch needs, without libX11.
+
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixStream};
+use std::path::PathBuf;
+
+pub const ATOM: u32 = 4;
+pub const RESOURCE_MANAGER: u32 = 23;
+pub const STRING: u32 = 31;
+pub const WM_NAME: u32 = 39;
+pub const WM_NORMAL_HINTS: u32 = 40;
+pub const WM_SIZE_HINTS: u32 = 41;
+pub const WM_CLASS: u32 = 67;
+
+const KEY_PRESS: u32 = 1;
+const BUTTON_PRESS: u32 = 1 << 2;
+const LEAVE_WINDOW: u32 = 1 << 5;
+const POINTER_MOTION: u32 = 1 << 6;
+const EXPOSURE: u32 = 1 << 15;
+const STRUCTURE_NOTIFY: u32 = 1 << 17;
+
+type Reader = Box<dyn Read + Send>;
+type Writer = Box<dyn Write + Send>;
+
+/// The server information received when connecting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Setup {
+    id_base: u32,
+    root: u32,
+    depth: u8,
+    max_request: usize,
+    big_endian_images: bool,
+    keycodes: (u8, u8),
+}
+
+pub struct Connection {
+    /// Taken by the event thread once the synchronous setup is over.
+    reader: Option<Reader>,
+    writer: Writer,
+    setup: Setup,
+    next_id: u32,
+}
+
+/// A 32-byte event or reply header plus any extra reply data.
+pub struct Message {
+    pub head: [u8; 32],
+    extra: Vec<u8>,
+}
+
+impl Connection {
+    pub fn open() -> io::Result<Self> {
+        let display = std::env::var("DISPLAY").map_err(|_| other("no display found (DISPLAY is not set)"))?;
+        let (host, number) = parse_display(&display).ok_or_else(|| other("DISPLAY is not valid"))?;
+        let (mut reader, mut writer) = connect(host, number)?;
+        let cookie = read_cookie(number).unwrap_or_default();
+        writer.write_all(&setup_request(&cookie))?;
+
+        let mut head = [0u8; 8];
+        reader.read_exact(&mut head)?;
+        let mut body = vec![0u8; usize::from(u16_at(&head, 6)) * 4];
+        reader.read_exact(&mut body)?;
+        if head[0] != 1 {
+            let reason = body.get(..usize::from(head[1])).unwrap_or_default();
+            let reason = String::from_utf8_lossy(reason);
+            return Err(other(&format!("the X server refused the connection: {}", reason.trim())));
+        }
+        let setup = parse_setup(&body).ok_or_else(|| other("unexpected X server reply"))?;
+        if !matches!(setup.depth, 24 | 32) {
+            return Err(other("the display must use 24-bit color"));
+        }
+        Ok(Self { reader: Some(reader), writer, setup, next_id: setup.id_base })
+    }
+
+    pub fn take_reader(&mut self) -> Option<Reader> {
+        self.reader.take()
+    }
+
+    pub fn root(&self) -> u32 {
+        self.setup.root
+    }
+
+    fn new_id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn send(&mut self, request: Request) -> io::Result<()> {
+        self.writer.write_all(&request.finish())
+    }
+
+    /// Sends a request and waits for its reply. Only valid before `take_reader`.
+    fn call(&mut self, request: Request) -> io::Result<Message> {
+        self.send(request)?;
+        let reader = self.reader.as_mut().ok_or_else(|| other("the event loop already started"))?;
+        loop {
+            let message = read_message(reader)?;
+            match message.head[0] {
+                0 => return Err(other(&format!("X request failed (error {})", message.head[1]))),
+                1 => return Ok(message),
+                _ => {} // Events cannot matter before the window is shown.
+            }
+        }
+    }
+
+    pub fn atom(&mut self, name: &str) -> io::Result<u32> {
+        let request = Request::new(16, 0).u16(name.len() as u16).u16(0).bytes(name.as_bytes());
+        Ok(u32_at(&self.call(request)?.head, 8))
+    }
+
+    pub fn string_property(&mut self, window: u32, property: u32) -> io::Result<String> {
+        let request = Request::new(20, 0).u32(window).u32(property).u32(STRING).u32(0).u32(0x4000);
+        let reply = self.call(request)?;
+        let length = u32_at(&reply.head, 16) as usize;
+        Ok(String::from_utf8_lossy(reply.extra.get(..length).unwrap_or_default()).into_owned())
+    }
+
+    /// Key symbols by key code, without modifiers.
+    pub fn key_symbols(&mut self) -> io::Result<Vec<(u8, u32)>> {
+        let (first, last) = self.setup.keycodes;
+        let count = last.saturating_sub(first).saturating_add(1);
+        let reply = self.call(Request::new(101, 0).bytes(&[first, count, 0, 0]))?;
+        let per_key = usize::from(reply.head[1]).max(1) * 4;
+        Ok((first..=last).zip(reply.extra.chunks_exact(per_key).map(|k| u32_at(k, 0))).collect())
+    }
+
+    pub fn create_window(&mut self, width: u16, height: u16) -> io::Result<(u32, u32)> {
+        let (window, gc) = (self.new_id(), self.new_id());
+        let events = KEY_PRESS | BUTTON_PRESS | LEAVE_WINDOW | POINTER_MOTION | EXPOSURE | STRUCTURE_NOTIFY;
+        let create = Request::new(1, 0) // Depth 0: copy from the parent.
+            .u32(window)
+            .u32(self.setup.root)
+            .u16(0)
+            .u16(0)
+            .u16(width)
+            .u16(height)
+            .u16(0)
+            .u16(1)
+            .u32(0)
+            .u32(0x800)
+            .u32(events);
+        self.send(create)?;
+        self.send(Request::new(55, 0).u32(gc).u32(window).u32(0))?;
+        Ok((window, gc))
+    }
+
+    pub fn map_window(&mut self, window: u32) -> io::Result<()> {
+        self.send(Request::new(8, 0).u32(window))?;
+        self.writer.flush()
+    }
+
+    pub fn set_text(&mut self, window: u32, property: u32, kind: u32, text: &str) -> io::Result<()> {
+        let request = Request::new(18, 0).u32(window).u32(property).u32(kind);
+        self.send(request.bytes(&[8, 0, 0, 0]).u32(text.len() as u32).bytes(text.as_bytes()))
+    }
+
+    pub fn set_values(&mut self, window: u32, property: u32, kind: u32, values: &[u32]) -> io::Result<()> {
+        let request = Request::new(18, 0).u32(window).u32(property).u32(kind);
+        let request = request.bytes(&[32, 0, 0, 0]).u32(values.len() as u32);
+        self.send(values.iter().fold(request, |r, v| r.u32(*v)))
+    }
+
+    /// Copies 0x00RRGGBB pixels to the window, split to fit the request limit.
+    pub fn put_image(&mut self, window: u32, gc: u32, width: usize, pixels: &[u32]) -> io::Result<()> {
+        const HEADER: usize = 24;
+        let rows = (self.setup.max_request - HEADER) / (width * 4).max(1);
+        if rows == 0 {
+            return Err(other("the window is too wide for this X server"));
+        }
+        for (index, part) in pixels.chunks(rows * width).enumerate() {
+            let mut data = Vec::with_capacity(part.len() * 4);
+            for pixel in part {
+                let bytes =
+                    if self.setup.big_endian_images { pixel.to_be_bytes() } else { pixel.to_le_bytes() };
+                data.extend_from_slice(&bytes);
+            }
+            let request = Request::new(72, 2)
+                .u32(window)
+                .u32(gc)
+                .u16(width as u16)
+                .u16((part.len() / width) as u16)
+                .u16(0)
+                .u16((index * rows) as u16)
+                .bytes(&[0, self.setup.depth, 0, 0])
+                .bytes(&data);
+            self.send(request)?;
+        }
+        self.writer.flush()
+    }
+}
+
+/// Reads the next event, reply or error.
+pub fn read_message(reader: &mut impl Read) -> io::Result<Message> {
+    let mut head = [0u8; 32];
+    reader.read_exact(&mut head)?;
+    let has_extra = matches!(head[0] & 0x7f, 1 | 35);
+    let mut extra = vec![0u8; if has_extra { u32_at(&head, 4) as usize * 4 } else { 0 }];
+    reader.read_exact(&mut extra)?;
+    Ok(Message { head, extra })
+}
+
+/// Builds one little-endian request.
+struct Request(Vec<u8>);
+
+impl Request {
+    fn new(opcode: u8, detail: u8) -> Self {
+        Self(vec![opcode, detail, 0, 0])
+    }
+
+    fn u16(self, value: u16) -> Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    fn u32(self, value: u32) -> Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    fn bytes(mut self, bytes: &[u8]) -> Self {
+        self.0.extend_from_slice(bytes);
+        self
+    }
+
+    /// Pads to four bytes and fills in the length.
+    fn finish(mut self) -> Vec<u8> {
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+        let words = (self.0.len() / 4) as u16;
+        self.0[2..4].copy_from_slice(&words.to_le_bytes());
+        self.0
+    }
+}
+
+fn setup_request(cookie: &[u8]) -> Vec<u8> {
+    let name: &[u8] = if cookie.is_empty() { b"" } else { b"MIT-MAGIC-COOKIE-1" };
+    let mut out = vec![b'l', 0, 11, 0, 0, 0];
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(cookie.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    for part in [name, cookie] {
+        out.extend_from_slice(part);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+fn parse_setup(body: &[u8]) -> Option<Setup> {
+    let header = body.get(..32)?;
+    let vendor = usize::from(u16_at(header, 16)).next_multiple_of(4);
+    let screen = body.get(32 + vendor + usize::from(header[21]) * 8..)?.get(..40)?;
+    Some(Setup {
+        id_base: u32_at(header, 4),
+        root: u32_at(screen, 0),
+        depth: screen[38],
+        max_request: usize::from(u16_at(header, 18)) * 4,
+        big_endian_images: header[22] != 0,
+        keycodes: (header[26], header[27]),
+    })
+}
+
+/// Splits "host:display.screen".
+fn parse_display(display: &str) -> Option<(&str, u16)> {
+    let (host, rest) = display.rsplit_once(':')?;
+    Some((host, rest.split('.').next()?.parse().ok()?))
+}
+
+fn connect(host: &str, number: u16) -> io::Result<(Reader, Writer)> {
+    if host.is_empty() || host == "unix" {
+        let path = format!("/tmp/.X11-unix/X{number}");
+        let stream = UnixStream::connect(&path).or_else(|error| {
+            let address = SocketAddr::from_abstract_name(&path)?;
+            UnixStream::connect_addr(&address).map_err(|_| error)
+        })?;
+        return Ok((Box::new(stream.try_clone()?), Box::new(stream)));
+    }
+    let port = 6000u16.checked_add(number).ok_or_else(|| other("DISPLAY is not valid"))?;
+    let stream = TcpStream::connect((host, port))?;
+    stream.set_nodelay(true)?;
+    Ok((Box::new(stream.try_clone()?), Box::new(stream)))
+}
+
+fn read_cookie(number: u16) -> Option<Vec<u8>> {
+    let path = std::env::var_os("XAUTHORITY")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".Xauthority")))?;
+    find_cookie(&std::fs::read(path).ok()?, number)
+}
+
+/// Finds the cookie of a display in an Xauthority file.
+fn find_cookie(mut data: &[u8], number: u16) -> Option<Vec<u8>> {
+    let number = number.to_string();
+    loop {
+        data = data.get(2..)?; // Address family.
+        let mut field = || {
+            let length = usize::from(u16::from_be_bytes(data.get(..2)?.try_into().ok()?));
+            let value = data.get(2..2 + length)?;
+            data = &data[2 + length..];
+            Some(value)
+        };
+        let (_address, display, name, cookie) = (field()?, field()?, field()?, field()?);
+        if (display.is_empty() || display == number.as_bytes()) && name == b"MIT-MAGIC-COOKIE-1" {
+            return Some(cookie.to_vec());
+        }
+    }
+}
+
+pub fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn other(message: &str) -> io::Error {
+    io::Error::other(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_strings() {
+        assert_eq!(parse_display(":0"), Some(("", 0)));
+        assert_eq!(parse_display("localhost:10.0"), Some(("localhost", 10)));
+        assert_eq!(parse_display("nonsense"), None);
+    }
+
+    #[test]
+    fn requests_are_padded_and_carry_their_length() {
+        let bytes = Request::new(16, 0).u16(5).u16(0).bytes(b"HELLO").finish();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(u16_at(&bytes, 2), 4);
+    }
+
+    #[test]
+    fn cookies_are_matched_by_display_number() {
+        let mut file = Vec::new();
+        for (display, cookie) in [("1", b"one"), ("0", b"two")] {
+            file.extend_from_slice(&[1, 0]);
+            for field in [b"host".as_slice(), display.as_bytes(), b"MIT-MAGIC-COOKIE-1", cookie] {
+                file.extend_from_slice(&(field.len() as u16).to_be_bytes());
+                file.extend_from_slice(field);
+            }
+        }
+        assert_eq!(find_cookie(&file, 0).as_deref(), Some(b"two".as_slice()));
+        assert_eq!(find_cookie(&file, 7), None);
+        assert_eq!(find_cookie(&file[..20], 0), None);
+    }
+
+    #[test]
+    fn truncated_setup_is_rejected() {
+        assert_eq!(parse_setup(&[0; 31]), None);
+        assert_eq!(parse_setup(&[0; 40]), None);
+    }
+}
