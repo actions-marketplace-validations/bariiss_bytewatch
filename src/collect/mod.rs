@@ -47,7 +47,10 @@ pub fn run(on_update: impl Fn(Update)) {
     let mut next = last + INTERVAL;
     loop {
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
-        let reading = collector.sample();
+        let mut reading = collector.sample();
+        for (name, _) in &mut reading.apps {
+            names::remove_control_characters(name);
+        }
         let now = Instant::now();
         on_update(Update { reading, seconds: (now - last).as_secs_f64(), notice: collector.notice() });
         last = now;
@@ -57,6 +60,14 @@ pub fn run(on_update: impl Fn(Update)) {
             next = now + INTERVAL;
         }
     }
+}
+
+/// Gives up special rights on the calling thread. Call this first in `main`; the
+/// collector thread takes back what it needs.
+pub fn drop_privileges() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    os::privileges::lower()?;
+    Ok(())
 }
 
 /// Releases system-wide resources that outlive the process.

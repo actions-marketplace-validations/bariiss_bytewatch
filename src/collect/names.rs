@@ -17,6 +17,14 @@ pub fn from_path(path: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// Any program can choose its file name, so make sure it cannot send escape
+/// sequences to the terminal.
+pub fn remove_control_characters(name: &mut String) {
+    if name.contains(char::is_control) {
+        *name = name.replace(char::is_control, "\u{fffd}");
+    }
+}
+
 fn is_version(part: &str) -> bool {
     let part = part.strip_prefix('v').unwrap_or(part);
     part.contains('.')
@@ -26,7 +34,7 @@ fn is_version(part: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::from_path;
+    use super::{from_path, remove_control_characters};
 
     fn name(path: &str) -> String {
         from_path(path).unwrap()
@@ -52,6 +60,13 @@ mod tests {
     fn skips_version_directories() {
         assert_eq!(name("/Users/me/.local/share/claude/versions/2.1.358"), "claude");
         assert_eq!(name("/usr/bin/python3.13"), "python3.13");
+    }
+
+    #[test]
+    fn escape_sequences_are_neutralised() {
+        let mut name = "evil\x1b[2Jname\n".to_owned();
+        remove_control_characters(&mut name);
+        assert_eq!(name, "evil\u{fffd}[2Jname\u{fffd}");
     }
 
     #[test]

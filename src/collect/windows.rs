@@ -9,7 +9,7 @@ use crate::model::{Reading, Traffic};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const EVENT_TRACE_CONTROL_STOP: u32 = 1;
@@ -18,7 +18,12 @@ const EVENT_TRACE_CONTROL_STOP: u32 = 1;
 const KERNEL_NETWORK: Guid =
     Guid(0x7dd4_2a49, 0x5329, 0x4832, [0x8d, 0xfd, 0x43, 0xd9, 0x79, 0x15, 0x3a, 0x88]);
 
+/// Microsoft-Windows-Kernel-Process, {22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}
+const KERNEL_PROCESS: Guid =
+    Guid(0x22fb_2cd6, 0x0e7b, 0x422b, [0xa0, 0xc7, 0x2f, 0xad, 0x1f, 0xd0, 0xe7, 0x16]);
+
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
 #[link(name = "advapi32")]
@@ -52,34 +57,49 @@ unsafe extern "system" {
     fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, len: *mut u32) -> i32;
 }
 
-static PENDING: Mutex<Option<HashMap<u32, Traffic>>> = Mutex::new(None);
+/// What the event thread hands to the collector.
+#[derive(Default)]
+struct Events {
+    traffic: HashMap<u32, Traffic>,
+    /// Programs started while we are running. Events arrive late, so a short
+    /// program may be gone before anyone could ask Windows for its name.
+    started: HashMap<u32, String>,
+    ended: Vec<u32>,
+}
 
-fn pending() -> MutexGuard<'static, Option<HashMap<u32, Traffic>>> {
-    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+static EVENTS: LazyLock<Mutex<Events>> = LazyLock::new(Mutex::default);
+
+fn events() -> MutexGuard<'static, Events> {
+    EVENTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub struct Collector {
     /// Windows error code when the event session could not be started.
     session: Result<(), u32>,
-    interfaces: Counters<u32>,
+    interfaces: Counters<AdapterKey>,
     names: HashMap<u32, String>,
-    samples: u32,
+    /// Processes that ended before the previous sample.
+    ended: Vec<u32>,
 }
 
 impl Collector {
     pub fn new() -> Self {
-        let mut this =
-            Self { session: start_session(), interfaces: Counters::new(), names: HashMap::new(), samples: 0 };
+        let mut this = Self {
+            session: start_session(),
+            interfaces: Counters::new(),
+            names: HashMap::new(),
+            ended: Vec::new(),
+        };
         this.sample(); // Sets the baseline.
         this
     }
 
     pub fn sample(&mut self) -> Reading {
-        self.samples += 1;
-        if self.samples.is_multiple_of(60) {
-            self.names.clear(); // Process ids are reused.
-        }
-        let traffic = pending().take().unwrap_or_default();
+        let (traffic, ended) = {
+            let mut events = events();
+            self.names.extend(events.started.drain());
+            (std::mem::take(&mut events.traffic), std::mem::take(&mut events.ended))
+        };
         let apps = traffic
             .into_iter()
             .map(|(pid, traffic)| {
@@ -87,9 +107,13 @@ impl Collector {
                 (name.clone(), traffic)
             })
             .collect();
+        // Names stay for one more sample, for events that arrive late.
+        for pid in std::mem::replace(&mut self.ended, ended) {
+            self.names.remove(&pid);
+        }
         let mut total = Traffic::default();
-        for (index, now) in physical_interfaces() {
-            total += self.interfaces.delta(index, now);
+        for (adapter, now) in physical_interfaces() {
+            total += self.interfaces.delta(adapter, now);
         }
         // Events arrive up to a second after the interface counters, so a gap
         // between the two is only meaningful when there are no events at all.
@@ -161,6 +185,7 @@ fn start_session() -> Result<(), u32> {
     const ENABLE_PROVIDER: u32 = 1;
     const LEVEL_INFORMATION: u8 = 4;
     const IPV4_AND_IPV6: u64 = 0x10 | 0x20;
+    const PROCESSES: u64 = 0x10;
     const INVALID_TRACE: u64 = u64::MAX;
     const REAL_TIME_EVENT_RECORDS: u32 = 0x100 | 0x1000_0000;
 
@@ -173,19 +198,15 @@ fn start_session() -> Result<(), u32> {
     if status != 0 {
         return Err(status);
     }
-    // SAFETY: `session` was started above; the provider GUID is static.
-    let status = unsafe {
-        EnableTraceEx2(
-            session,
-            &KERNEL_NETWORK,
-            ENABLE_PROVIDER,
-            LEVEL_INFORMATION,
-            IPV4_AND_IPV6,
-            0,
-            0,
-            null(),
-        )
+    let enable = |provider: &Guid, keywords: u64| {
+        // SAFETY: `session` was started above and `provider` is a valid GUID.
+        unsafe {
+            EnableTraceEx2(session, provider, ENABLE_PROVIDER, LEVEL_INFORMATION, keywords, 0, 0, null())
+        }
     };
+    // Without process events only the names of very short programs are lost.
+    enable(&KERNEL_PROCESS, PROCESSES);
+    let status = enable(&KERNEL_NETWORK, IPV4_AND_IPV6);
     if status != 0 {
         shutdown();
         return Err(status);
@@ -211,23 +232,53 @@ fn start_session() -> Result<(), u32> {
 
 /// Receives one `EVENT_RECORD`.
 unsafe extern "system" fn on_event(record: *const u8) {
+    const PROVIDER: usize = 24;
     const EVENT_ID: usize = 40;
     const USER_DATA_LENGTH: usize = 86;
     const USER_DATA: usize = 96;
     // SAFETY: the system passes a valid EVENT_RECORD (112 bytes) whose data
     // pointer covers `UserDataLength` bytes during the callback.
-    let (id, data) = unsafe {
+    let (provider, id, data) = unsafe {
+        let provider = record.add(PROVIDER).cast::<Guid>().read_unaligned();
         let id = record.add(EVENT_ID).cast::<u16>().read_unaligned();
         let len = record.add(USER_DATA_LENGTH).cast::<u16>().read_unaligned();
         let data = record.add(USER_DATA).cast::<*const u8>().read_unaligned();
         if data.is_null() {
             return;
         }
-        (id, std::slice::from_raw_parts(data, usize::from(len)))
+        (provider, id, std::slice::from_raw_parts(data, usize::from(len)))
     };
-    if let Some((pid, traffic)) = transfer(id, data) {
-        *pending().get_or_insert_default().entry(pid).or_default() += traffic;
+    if provider == KERNEL_NETWORK {
+        if let Some((pid, traffic)) = transfer(id, data) {
+            *events().traffic.entry(pid).or_default() += traffic;
+        }
+    } else if provider == KERNEL_PROCESS {
+        const STARTED: u16 = 1;
+        const ENDED: u16 = 2;
+        let Some(pid) = u32_at(data, 0) else { return };
+        match id {
+            STARTED => {
+                if let Some(name) = image_path(data).and_then(|path| names::from_path(&path)) {
+                    events().started.insert(pid, name);
+                }
+            }
+            ENDED => events().ended.push(pid),
+            _ => {}
+        }
     }
+}
+
+/// Finds the program path in a "process started" event. The fields before it
+/// differ between Windows versions, but the path always starts the same way.
+fn image_path(data: &[u8]) -> Option<String> {
+    let prefix: Vec<u8> = r"\Device\".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let start = data.windows(prefix.len()).position(|window| window == prefix)?;
+    let units = data[start..].as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
+    Some(char::decode_utf16(units.take_while(|unit| *unit != 0)).map(|c| c.unwrap_or('\u{fffd}')).collect())
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
 /// Process id and size of a "data sent" or "data received" event. The payload
@@ -240,8 +291,7 @@ fn transfer(id: u16, data: &[u8]) -> Option<(u32, Traffic)> {
         27 | 59 => (16, true),  // TCP and UDP over IPv6, received
         _ => return None,
     };
-    let number = |at: usize| Some(u32::from_ne_bytes(data.get(at..at + 4)?.try_into().ok()?));
-    let (pid, size) = (number(0)?, u64::from(number(4)?));
+    let (pid, size) = (u32_at(data, 0)?, u64::from(u32_at(data, 4)?));
     let remote = data.get(8..8 + address_len)?;
     let local = data.get(8 + address_len..8 + 2 * address_len)?;
     let loopback =
@@ -276,12 +326,19 @@ fn process_name(pid: u32) -> String {
     path.and_then(|p| names::from_path(&p)).unwrap_or_else(|| "Ended processes".to_owned())
 }
 
-/// Counters of the network adapters that are real hardware.
-fn physical_interfaces() -> Vec<(u32, Traffic)> {
+/// Hardware address, or the interface index for adapters without one.
+type AdapterKey = [u8; 8];
+
+/// Counters of the network adapters that are real hardware. Cloud machines can
+/// expose one card twice, under the same hardware address; the larger counter
+/// covers both.
+fn physical_interfaces() -> HashMap<AdapterKey, Traffic> {
     // Offsets inside MIB_IF_TABLE2 and MIB_IF_ROW2.
     const FIRST_ROW: usize = 8;
     const ROW_SIZE: usize = 1352;
     const INDEX: usize = 8;
+    const ADDRESS_LENGTH: usize = 1056;
+    const ADDRESS: usize = 1060;
     const FLAGS: usize = 1152;
     const IN_OCTETS: usize = 1208;
     const OUT_OCTETS: usize = 1280;
@@ -291,7 +348,7 @@ fn physical_interfaces() -> Vec<(u32, Traffic)> {
     let mut table: *mut u8 = null_mut();
     // SAFETY: on success the system allocates the table, freed below.
     if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
-        return Vec::new();
+        return HashMap::new();
     }
     // SAFETY: the table starts with its row count, followed by that many rows.
     let rows = unsafe {
@@ -303,17 +360,23 @@ fn physical_interfaces() -> Vec<(u32, Traffic)> {
         bytes.copy_from_slice(&row[at..at + 8]);
         u64::from_ne_bytes(bytes)
     };
-    let found = rows
-        .as_chunks::<ROW_SIZE>()
-        .0
-        .iter()
+    let mut found: HashMap<AdapterKey, Traffic> = HashMap::new();
+    for row in rows.as_chunks::<ROW_SIZE>().0 {
         // Filter drivers repeat the counters of the adapter below them.
-        .filter(|row| row[FLAGS] & (HARDWARE | FILTER) == HARDWARE)
-        .map(|row| {
-            let index = number(row, INDEX) as u32;
-            (index, Traffic { rx: number(row, IN_OCTETS), tx: number(row, OUT_OCTETS) })
-        })
-        .collect();
+        if row[FLAGS] & (HARDWARE | FILTER) != HARDWARE {
+            continue;
+        }
+        let mut key = AdapterKey::default();
+        if row[ADDRESS_LENGTH] == 6 {
+            key[..6].copy_from_slice(&row[ADDRESS..ADDRESS + 6]);
+        } else {
+            key[4..].copy_from_slice(&row[INDEX..INDEX + 4]);
+            key[0] = 0xff;
+        }
+        let now = Traffic { rx: number(row, IN_OCTETS), tx: number(row, OUT_OCTETS) };
+        let entry = found.entry(key).or_default();
+        *entry = Traffic { rx: entry.rx.max(now.rx), tx: entry.tx.max(now.tx) };
+    }
     // SAFETY: allocated by GetIfTable2 and not used afterwards.
     unsafe { FreeMibTable(table) };
     found
@@ -345,6 +408,17 @@ mod tests {
         let mut localhost = [0u8; 16];
         localhost[15] = 1;
         assert_eq!(transfer(26, &event(1, 5, &localhost, &localhost)), None);
+    }
+
+    #[test]
+    fn finds_the_program_path_at_any_offset() {
+        let path = r"\Device\HarddiskVolume3\Windows\System32\curl.exe";
+        for before in [28, 41] {
+            let mut data = vec![0u8; before];
+            data.extend(path.encode_utf16().chain([0, 7]).flat_map(u16::to_le_bytes));
+            assert_eq!(image_path(&data).as_deref(), Some(path));
+        }
+        assert_eq!(image_path(&[0; 64]), None);
     }
 
     #[test]

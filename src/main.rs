@@ -17,6 +17,11 @@ Usage: bytewatch [OPTION]
   --help         Print this help";
 
 fn main() -> ExitCode {
+    if let Err(error) = collect::drop_privileges() {
+        platform::fail(&format!("could not drop privileges: {error}"));
+        return ExitCode::FAILURE;
+    }
+    platform::harden();
     // macOS may add its own "-psn_…" argument when an app is opened from Finder.
     let argument = std::env::args().nth(1).filter(|a| !a.starts_with("-psn"));
     if argument.is_some() {

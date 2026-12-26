@@ -75,7 +75,14 @@ fn interface_names() -> Vec<String> {
     if physical.is_empty() {
         return all; // Containers only have virtual interfaces.
     }
-    physical.into_iter().cloned().collect()
+    // Cloud machines can expose one card twice, with the fast path attached to
+    // the main interface. The main one already counts both.
+    let attached = |name: &str| {
+        let master = fs::read_link(format!("/sys/class/net/{name}/master")).ok();
+        let master = master.as_deref().and_then(|path| path.file_name()?.to_str());
+        master.is_some_and(|master| physical.iter().any(|other| *other == master))
+    };
+    physical.iter().filter(|name| !attached(name)).map(|name| (*name).clone()).collect()
 }
 
 pub fn interfaces() -> Vec<(String, Traffic)> {

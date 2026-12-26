@@ -5,6 +5,7 @@
 //! Either way, whatever cannot be tied to an app is reported as unattributed.
 
 mod packets;
+pub mod privileges;
 mod proc;
 mod sockets;
 
@@ -47,6 +48,8 @@ pub struct Collector {
 
 impl Collector {
     pub fn new() -> Self {
+        // Failing leaves the limited view, which says so on screen.
+        let _ = privileges::raise();
         let source = Capture::start().map_or_else(
             |_| Source::Sockets { counters: SocketCounters::default(), owners: HashMap::new() },
             Source::Packets,

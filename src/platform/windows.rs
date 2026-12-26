@@ -206,6 +206,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn AttachConsole(process: u32) -> i32;
+    fn SetDefaultDllDirectories(flags: u32) -> i32;
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
@@ -297,6 +298,14 @@ pub fn message_box(text: &str) {
     let (text, title) = (wide(text), wide(TITLE));
     // SAFETY: both strings are NUL-terminated and outlive the call.
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), ERROR_ICON) };
+}
+
+/// Bytewatch may run as administrator from a downloads folder, so libraries
+/// placed next to it must not be loaded. `build.rs` covers those loaded at start.
+pub fn load_libraries_from_system_only() {
+    const SYSTEM32: u32 = 0x800;
+    // SAFETY: no pointers involved.
+    unsafe { SetDefaultDllDirectories(SYSTEM32) };
 }
 
 /// Lets command-line output reach the terminal that started us.

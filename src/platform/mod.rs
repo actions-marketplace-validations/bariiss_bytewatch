@@ -25,6 +25,12 @@ pub fn fail(message: &str) {
     os::message_box(message);
 }
 
+/// Applies process-wide security settings. Call this early in `main`.
+pub fn harden() {
+    #[cfg(windows)]
+    os::load_libraries_from_system_only();
+}
+
 /// Makes terminal output visible. Windows detaches graphical programs from the
 /// terminal they were started from; elsewhere there is nothing to do.
 pub fn attach_console() {

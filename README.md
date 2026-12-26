@@ -66,7 +66,8 @@ sudo setcap cap_net_raw,cap_dac_read_search,cap_sys_ptrace+ep "$(readlink -f "$(
 ```
 
 `cap_net_raw` reads packet headers; the other two find out which app owns a
-connection when it belongs to another user. Repeat this after each update.
+connection when it belongs to another user. Only the measuring threads use these
+rights; the window runs without them. Repeat this after each update.
 
 ## Good to know
 

@@ -1,7 +1,7 @@
 //! The part of the X11 wire protocol Bytewatch needs, without libX11.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::PathBuf;
@@ -53,8 +53,8 @@ impl Connection {
     pub fn open() -> io::Result<Self> {
         let display = std::env::var("DISPLAY").map_err(|_| other("no display found (DISPLAY is not set)"))?;
         let (host, number) = parse_display(&display).ok_or_else(|| other("DISPLAY is not valid"))?;
-        let (mut reader, mut writer) = connect(host, number)?;
-        let cookie = read_cookie(number).unwrap_or_default();
+        let (mut reader, mut writer, peer) = connect(host, number)?;
+        let cookie = read_cookie(peer, number).unwrap_or_default();
         writer.write_all(&setup_request(&cookie))?;
 
         let mut head = [0u8; 8];
@@ -263,41 +263,58 @@ fn parse_display(display: &str) -> Option<(&str, u16)> {
     Some((host, rest.split('.').next()?.parse().ok()?))
 }
 
-fn connect(host: &str, number: u16) -> io::Result<(Reader, Writer)> {
+/// Connects and reports the server's address, or `None` for this computer.
+fn connect(host: &str, number: u16) -> io::Result<(Reader, Writer, Option<IpAddr>)> {
     if host.is_empty() || host == "unix" {
         let path = format!("/tmp/.X11-unix/X{number}");
         let stream = UnixStream::connect(&path).or_else(|error| {
             let address = SocketAddr::from_abstract_name(&path)?;
             UnixStream::connect_addr(&address).map_err(|_| error)
         })?;
-        return Ok((Box::new(stream.try_clone()?), Box::new(stream)));
+        return Ok((Box::new(stream.try_clone()?), Box::new(stream), None));
     }
     let port = 6000u16.checked_add(number).ok_or_else(|| other("DISPLAY is not valid"))?;
     let stream = TcpStream::connect((host, port))?;
     stream.set_nodelay(true)?;
-    Ok((Box::new(stream.try_clone()?), Box::new(stream)))
+    // Forwarded displays (ssh -X) listen on loopback and count as local.
+    let peer = Some(stream.peer_addr()?.ip().to_canonical()).filter(|ip| !ip.is_loopback());
+    Ok((Box::new(stream.try_clone()?), Box::new(stream), peer))
 }
 
-fn read_cookie(number: u16) -> Option<Vec<u8>> {
+fn read_cookie(peer: Option<IpAddr>, number: u16) -> Option<Vec<u8>> {
     let path = std::env::var_os("XAUTHORITY")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".Xauthority")))?;
-    find_cookie(&std::fs::read(path).ok()?, number)
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    find_cookie(&std::fs::read(path).ok()?, &server_address(peer, hostname.trim()), number)
 }
 
-/// Finds the cookie of a display in an Xauthority file.
-fn find_cookie(mut data: &[u8], number: u16) -> Option<Vec<u8>> {
+/// Address family and address under which Xauthority files a server.
+fn server_address(peer: Option<IpAddr>, hostname: &str) -> (u16, Vec<u8>) {
+    match peer {
+        Some(IpAddr::V4(ip)) => (0, ip.octets().to_vec()),
+        Some(IpAddr::V6(ip)) => (6, ip.octets().to_vec()),
+        None => (256, hostname.as_bytes().to_vec()),
+    }
+}
+
+/// Finds the cookie for exactly this server, so it is never sent to another.
+fn find_cookie(mut data: &[u8], server: &(u16, Vec<u8>), number: u16) -> Option<Vec<u8>> {
+    const ANY_SERVER: u16 = 0xffff;
     let number = number.to_string();
     loop {
-        data = data.get(2..)?; // Address family.
+        let family = u16::from_be_bytes(data.get(..2)?.try_into().ok()?);
+        data = &data[2..];
         let mut field = || {
             let length = usize::from(u16::from_be_bytes(data.get(..2)?.try_into().ok()?));
             let value = data.get(2..2 + length)?;
             data = &data[2 + length..];
             Some(value)
         };
-        let (_address, display, name, cookie) = (field()?, field()?, field()?, field()?);
-        if (display.is_empty() || display == number.as_bytes()) && name == b"MIT-MAGIC-COOKIE-1" {
+        let (address, display, name, cookie) = (field()?, field()?, field()?, field()?);
+        let same_server = family == ANY_SERVER || family == server.0 && address == server.1;
+        let same_display = display.is_empty() || display == number.as_bytes();
+        if same_server && same_display && name == b"MIT-MAGIC-COOKIE-1" {
             return Some(cookie.to_vec());
         }
     }
@@ -334,18 +351,30 @@ mod tests {
     }
 
     #[test]
-    fn cookies_are_matched_by_display_number() {
+    fn cookies_only_go_to_their_own_server() {
         let mut file = Vec::new();
-        for (display, cookie) in [("1", b"one"), ("0", b"two")] {
-            file.extend_from_slice(&[1, 0]);
-            for field in [b"host".as_slice(), display.as_bytes(), b"MIT-MAGIC-COOKIE-1", cookie] {
+        for (family, address, display, cookie) in [
+            (0u16, [10, 0, 0, 9].as_slice(), "0", b"remote"),
+            (256, b"other", "0", b"others"),
+            (256, b"laptop", "1", b"second"),
+            (256, b"laptop", "0", b"wanted"),
+        ] {
+            file.extend_from_slice(&family.to_be_bytes());
+            for field in [address, display.as_bytes(), b"MIT-MAGIC-COOKIE-1", cookie] {
                 file.extend_from_slice(&(field.len() as u16).to_be_bytes());
                 file.extend_from_slice(field);
             }
         }
-        assert_eq!(find_cookie(&file, 0).as_deref(), Some(b"two".as_slice()));
-        assert_eq!(find_cookie(&file, 7), None);
-        assert_eq!(find_cookie(&file[..20], 0), None);
+        let find = |peer: Option<&str>, number| {
+            let peer = peer.map(|ip| ip.parse().unwrap());
+            find_cookie(&file, &server_address(peer, "laptop"), number)
+        };
+        assert_eq!(find(None, 0).as_deref(), Some(b"wanted".as_slice()));
+        assert_eq!(find(None, 1).as_deref(), Some(b"second".as_slice()));
+        assert_eq!(find(Some("10.0.0.9"), 0).as_deref(), Some(b"remote".as_slice()));
+        assert_eq!(find(Some("10.0.0.8"), 0), None);
+        assert_eq!(find(None, 7), None);
+        assert_eq!(find_cookie(&file[..20], &server_address(None, "laptop"), 0), None);
     }
 
     #[test]
