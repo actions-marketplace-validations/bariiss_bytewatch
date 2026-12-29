@@ -18,6 +18,7 @@ pub use tools::{Facts, LimitUse};
 use crate::collect::{self, Pace};
 use crate::json::{Value, object};
 use crate::model::Model;
+use crate::origin::Origins;
 use crate::platform;
 use desk::Question;
 use protocol::{Call, Protocol, Step};
@@ -215,11 +216,15 @@ fn measure() -> Sender<Question> {
     const ENOUGH: f64 = 3.0;
     let (asked, questions) = channel::<Question>();
     let model = RefCell::new(Model::default());
-    let hides_system = platform::host().hides_system_ports;
+    let host = platform::host();
+    let origins = RefCell::new(Origins::new(host.origins));
+    let hides_system = host.hides_system_ports;
     collect::spawn(Pace::default(), move |update| {
         let mut model = model.borrow_mut();
         let metered = update.reading.metered;
         model.apply(update.reading, update.seconds);
+        let mut origins = origins.borrow_mut();
+        origins.update(model.programs());
         if model.measured >= ENOUGH {
             let facts = Facts {
                 model: &model,
@@ -228,6 +233,7 @@ fn measure() -> Sender<Question> {
                 metered,
                 limit: None,
                 hides_system,
+                origin: origins.known(),
             };
             questions.try_iter().for_each(|question| question.answer(&facts));
         }

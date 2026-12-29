@@ -14,9 +14,11 @@ mod os;
 #[cfg(unix)]
 mod autostart;
 pub mod channel;
+mod origin;
 pub mod terminal;
 
 use crate::collect::site_name;
+use crate::origin::Source;
 use crate::settings::Folder;
 use crate::ui::{App, Host};
 
@@ -34,7 +36,8 @@ pub fn host() -> Host {
     Host {
         icon: app_icon,
         draw_text: os::draw_text(),
-        site_name,
+        site_name: |address| site_name(*address),
+        origins: Source { stamp: origin::stamp, origin: origin::of },
         now,
         boot: os::boot_id().unwrap_or_default(),
         folder: Folder(os::settings_folder()),
