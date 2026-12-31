@@ -25,6 +25,19 @@ pub enum Action {
     MenuBarSpeeds(bool),
     Interval(u32),
     Span(u32),
+    HistoryDays(u8),
+    ReportDays(u8),
+    ActiveOnly(bool),
+    Behavior(bool),
+    Events,
+    History,
+    SmallOptions,
+    SmallCustom(bool),
+    SmallApp(usize),
+    PublicIp,
+    CheckIp,
+    CopyIp(std::net::IpAddr),
+    ClearEvents,
     Bits(bool),
     SiteNames(bool),
     UseLimit(bool),
@@ -79,6 +92,7 @@ pub struct State<'a> {
 }
 
 enum Shape {
+    Heat([Option<f32>; 24]),
     Card,
     Line,
     Title(String),
@@ -89,6 +103,10 @@ enum Shape {
     Segment(String, bool),
     Toggle(bool),
     Button(String),
+    SmallApp(String, String, Option<usize>),
+    Primary(String),
+    Address(String, f32),
+    Provider(Option<Country>, String),
     Field(String, bool),
     Language(Option<Country>, String, bool),
     /// Opens and closes the list of languages.
@@ -114,12 +132,107 @@ const SMALL: f32 = 11.5;
 const FLAG: (f32, f32) = (22.0, 14.0);
 
 impl Page {
+    pub fn report(app: &super::App, report: Action, selected: Option<u8>) -> Self {
+        let (canvas, layout, texts, units) = (&app.canvas, app.layout(), app.texts(), app.units());
+        let width =
+            if report == Action::SmallOptions { layout.width - 16. } else { (layout.width - 40.).min(640.) };
+        let left = (layout.width - width) / 2.;
+        let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
+        if report == Action::SmallOptions {
+            page.small_options(app);
+            return Self { height: page.y + 2. - layout.page().y, parts: page.parts };
+        } else if report == Action::PublicIp {
+            page.ip_report(app);
+        } else if report == Action::History {
+            let retention = app.settings.history_days;
+            let days = selected.unwrap_or(retention).min(retention);
+            let now = (app.host.now)();
+            let name = app.selected.as_ref().map(super::Choice::name);
+            let summary = match name {
+                Some(name) => app.history.for_app(name, days, now),
+                None => app.history.summary(days, now),
+            };
+            let usage = |total: crate::model::Traffic| {
+                format!("↓ {}    ↑ {}", units.bytes(total.rx as f64), units.bytes(total.tx as f64))
+            };
+            let title = canvas.elide(name.unwrap_or(texts.measurement), TEXT, width - 2. * PADDING);
+            page.open_card(&title);
+            if let Some(error) = app.history.error() {
+                page.row(texts.history, Some(error), 0.);
+            }
+            // Selecting a shorter report must never delete older data.
+            let label = |n: u8| n.to_string();
+            match retention {
+                30 => page.choice(texts.history_days, None, [1, 7, 30], days, Action::ReportDays, label),
+                7 => page.choice(texts.history_days, None, [1, 7], days, Action::ReportDays, label),
+                1 => {
+                    page.row(texts.history_days, Some("1"), 0.);
+                }
+                _ => page.choice(
+                    texts.history_days,
+                    Some(texts.history_help),
+                    [0, 1, 7, 30],
+                    days,
+                    Action::HistoryDays,
+                    |n| if n == 0 { texts.off.into() } else { label(n) },
+                ),
+            }
+            if days > 0 {
+                page.row(&usage(summary.total), Some(texts.coverage_help), 0.);
+            }
+            page.close_card();
+            if days > 0 {
+                let peak = summary.by_date.values().flatten().flatten().copied().max().unwrap_or(0).max(1);
+                page.open_card(&format!("{}    00 – 23", texts.daily));
+                if summary.daily.is_empty() {
+                    page.row(texts.no_traffic_yet, None, 0.);
+                }
+                for (date, total) in summary.daily.iter().rev() {
+                    let area = page.row(&date.to_string(), Some(&usage(*total)), (width - 170.).min(360.));
+                    let hours = summary.by_date[date]
+                        .map(|amount| amount.map(|bytes| (bytes as f32 / peak as f32).sqrt()));
+                    page.add(area, Shape::Heat(hours), None);
+                }
+                page.close_card();
+                if !summary.apps.is_empty() {
+                    page.open_card(texts.apps);
+                    for (app, total) in summary.apps {
+                        let name = canvas.elide(&app, TEXT, width - 2. * PADDING);
+                        page.row(&name, Some(&usage(total)), 0.);
+                    }
+                    page.close_card();
+                }
+            }
+        } else {
+            page.open_card(texts.alerts);
+            if app.events.is_empty() {
+                page.row(texts.no_events, None, 0.);
+            } else {
+                for (at, text) in &app.events {
+                    page.row(&super::timestamp(*at), Some(text), 0.);
+                }
+            }
+            page.close_card();
+            if !app.events.is_empty() {
+                page.buttons(&[(texts.clear_events, Action::ClearEvents)]);
+            }
+        }
+        Self { height: page.y + 16. - layout.page().y, parts: page.parts }
+    }
+
     pub fn new(canvas: &Canvas, layout: &Layout, state: &State<'_>) -> Self {
         let (settings, texts) = (state.settings, state.texts);
         let width = (layout.width - 40.0).min(640.0);
         let left = (layout.width - width) / 2.0;
         let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
 
+        let mut reports = vec![(texts.events, Action::Events)];
+        if !state.is_remote {
+            reports.push((texts.history, Action::History));
+            reports.push((texts.my_ip, Action::PublicIp));
+        }
+        reports.push((texts.small_window, Action::SmallOptions));
+        page.buttons(&reports);
         page.open_card(texts.general);
         page.languages(state);
         page.choice(
@@ -171,6 +284,7 @@ impl Page {
         page.close_card();
 
         page.open_card(texts.measurement);
+        page.row(texts.coverage, Some(texts.coverage_help), 0.);
         if !state.is_remote {
             let help = Some(texts.update_every_help);
             page.choice(texts.update_every, help, INTERVALS, settings.interval, Action::Interval, |every| {
@@ -181,6 +295,19 @@ impl Page {
         page.choice(texts.chart_shows, None, SPANS, settings.span, Action::Span, |minutes| {
             fill(texts.minutes, &[&minutes.to_string()])
         });
+        page.toggle(texts.active_only, None, settings.active_only, Action::ActiveOnly(!settings.active_only));
+        if !state.is_remote {
+            page.choice(
+                texts.history_days,
+                Some(texts.history_help),
+                [0, 1, 7, 30],
+                settings.history_days,
+                Action::HistoryDays,
+                |days| {
+                    if days == 0 { texts.off.to_owned() } else { days.to_string() }
+                },
+            );
+        }
         page.choice(texts.speed_unit, None, [false, true], settings.bits, Action::Bits, |bits| {
             // The unit alone, as it appears next to a speed.
             let example = Format { bits, ..state.units }.rate(5e6);
@@ -230,6 +357,107 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    fn small_options(&mut self, app: &super::App) {
+        let Some(open) = &app.page else { return };
+        let selected = &app.settings.small_apps;
+        // Fit complete rows at the resting position, including the shortest
+        // window. Leave space for rounded bottom corners.
+        let space = (app.layout().page().h - 2.).max(30.);
+        let row_height = (space / (space / 30.).floor()).floor().min(38.);
+        if open.small_choices.is_empty() {
+            let text = self.canvas.elide(app.texts().no_traffic_yet, TEXT, self.width - 12.);
+            self.add(Rect::new(self.left + 6., self.y, self.width - 12., 36.), Shape::Help(text), None);
+            self.y += 36.;
+        }
+        for (index, name) in open.small_choices.iter().enumerate() {
+            let order = selected.iter().position(|app| app == name);
+            let path = app.live.apps.get(&name.as_str().into()).map_or("", |app| app.path());
+            let area = Rect::new(self.left, self.y, self.width, row_height);
+            let enabled = order.is_some() || selected.len() < usize::from(crate::settings::MAX_SMALL_ROWS);
+            self.add(
+                area,
+                Shape::SmallApp(name.clone(), path.to_owned(), order),
+                enabled.then_some(Action::SmallApp(index)),
+            );
+            self.y += area.h;
+        }
+    }
+
+    fn ip_report(&mut self, app: &super::App) {
+        use super::IpCheck;
+
+        let Some(open) = &app.page else { return };
+        let texts = app.texts();
+        let busy = open.ip.iter().any(|state| matches!(state, IpCheck::Waiting(_)));
+        let idle = matches!(open.ip[0], IpCheck::Idle);
+        self.open_card(texts.public_ip);
+        let label = if busy {
+            texts.checking
+        } else if idle {
+            texts.check_ip
+        } else {
+            texts.refresh_ip
+        };
+        let area = self.row("ipify.org", Some(texts.ip_help), self.canvas.text_width(label, 12.) + 32.);
+        if busy {
+            self.add(area, Shape::Button(label.into()), None);
+        } else {
+            self.add(area, Shape::Primary(label.into()), Some(Action::CheckIp));
+        }
+        self.close_card();
+        for (protocol, state) in ["IPv4", "IPv6"].into_iter().zip(&open.ip) {
+            let title = match state {
+                IpCheck::Finished(_, at) => format!("{protocol}    ·    {}", super::timestamp(*at)),
+                _ => protocol.into(),
+            };
+            self.open_card(&title);
+            match state {
+                IpCheck::Idle => {
+                    self.row(texts.not_checked, None, 0.);
+                }
+                IpCheck::Waiting(_) => {
+                    self.row(texts.checking, None, 0.);
+                }
+                IpCheck::Finished(None, _) => {
+                    self.row(texts.ip_failed, None, 0.);
+                }
+                IpCheck::Finished(Some(info), _) => {
+                    let x = self.left + PADDING;
+                    let inner = self.width - 2. * PADDING;
+                    let copy = self.canvas.text_width(texts.copy, 12.) + 28.;
+                    let address = info.public.to_string();
+                    let room = inner - copy - 14.;
+                    let size = [22., 20., 18., 16., 14., 12.]
+                        .into_iter()
+                        .find(|size| self.canvas.text_width(&address, bold(*size)) <= room)
+                        .unwrap_or(12.);
+                    let area = Rect::new(x, self.y + 9., room, 34.);
+                    self.add(area, Shape::Address(address, size), None);
+                    let button = Rect::new(x + inner - copy, self.y + 12., copy, CONTROL);
+                    self.add(button, Shape::Button(texts.copy.into()), Some(Action::CopyIp(info.public)));
+                    self.y += 47.;
+                    let place = crate::geo::place(info.public);
+                    let mut details = Vec::new();
+                    if let Some(country) = place.country {
+                        details.push(country.name(app.language).to_owned());
+                    }
+                    if let Some(network) = place.network {
+                        details.push(format!("AS{}", network.number));
+                        details.push(network.name.to_owned());
+                    }
+                    if !details.is_empty() {
+                        let area = Rect::new(x, self.y, inner, 20.);
+                        self.add(area, Shape::Provider(place.country, details.join("   ·   ")), None);
+                        self.y += 28.;
+                    }
+                    let local = format!("{}    {}", texts.local_ip, info.local);
+                    self.button(&local, None, texts.copy, Action::CopyIp(info.local));
+                }
+            }
+            self.close_card();
+        }
+    }
+
     fn add(&mut self, area: Rect, shape: Shape, action: Option<Action>) {
         self.parts.push(Part { area, shape, action });
     }
@@ -412,6 +640,12 @@ impl Builder<'_> {
         self.toggle(texts.alert_new_ports, help, on, Action::AlertNewPorts(!on));
         let (on, help) = (alerts.new_countries, Some(texts.alert_new_countries_help));
         self.toggle(texts.alert_new_countries, help, on, Action::AlertNewCountries(!on));
+        self.toggle(
+            texts.behavior,
+            Some(texts.behavior_help),
+            alerts.behavior,
+            Action::Behavior(!alerts.behavior),
+        );
         self.row(texts.vpn_apps, Some(texts.vpn_apps_help), 0.0);
         for (index, app) in alerts.vpn_apps.iter().enumerate() {
             let app = self.canvas.elide(app, TEXT, self.width - 2.0 * PADDING - CONTROL - 20.0);
@@ -471,11 +705,11 @@ impl Builder<'_> {
 
 impl Frame<'_> {
     /// The row above the settings, which leads back.
-    pub fn page_toolbar(&mut self, done: &str) {
+    pub fn page_toolbar(&mut self, title: &str, done: &str) {
         let (t, button) = (self.theme, self.layout.done_button(self.button_width(done)));
         let y = button.y + button.h / 2.0;
         let x = self.layout.tab(0).x + 4.0;
-        self.label(self.texts.settings, (x, y), bold(16.0), t.text, Align::Left);
+        self.label(title, (x, y), bold(16.0), t.text, Align::Left);
         let hover = if self.hovers(button) { 0.85 } else { 1.0 };
         self.canvas.rounded_rect(button, button.h / 2.0, t.accent, hover);
         self.label(done, (button.x + button.w / 2.0, y), 12.0, t.on_accent, Align::Center);
@@ -500,6 +734,18 @@ impl Frame<'_> {
         let t = self.theme;
         let (middle, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
         match shape {
+            Shape::Heat(hours) => {
+                self.left_to_right(area, |frame, area| {
+                    let step = area.w / 24.;
+                    for (i, strength) in hours.iter().enumerate() {
+                        let cell = Rect::new(area.x + i as f32 * step, y - 6., step - 2., 12.);
+                        frame.canvas.rounded_rect(cell, 2., t.grid, 0.6);
+                        if let Some(strength) = strength {
+                            frame.canvas.rounded_rect(cell, 2., t.accent, 0.18 + strength * 0.82);
+                        }
+                    }
+                });
+            }
             Shape::Card => self.canvas.rounded_rect(area, 14.0, t.sheet, 1.0),
             Shape::Line => self.canvas.rect(area, t.grid, 0.6),
             Shape::Title(text) => self.label(text, (area.x, y), bold(TEXT), t.text, Align::Left),
@@ -524,6 +770,36 @@ impl Frame<'_> {
                 self.canvas.circle((knob, y), area.h / 2.0 - 3.0, 0xffffff);
             }
             Shape::Button(text) => self.button(area, text),
+            Shape::SmallApp(name, path, order) => {
+                let x = area.x + 8.;
+                if hovered {
+                    self.canvas.rounded_rect(area, 9., t.raised, 0.85);
+                }
+                self.app_icon(Rect::new(x, y - 10., 20., 20.), name, path);
+                let text = self.canvas.elide(self.app_name(name), TEXT, area.w - 80.);
+                self.label(&text, (x + 28., y), TEXT, t.text, Align::Left);
+                let cx = area.right() - 22.;
+                if let Some(index) = order {
+                    self.canvas.circle((cx, y), 10., t.accent);
+                    self.label(&(index + 1).to_string(), (cx, y), bold(11.), t.on_accent, Align::Center);
+                } else {
+                    self.canvas.circle((cx, y), 9., t.neutral);
+                    self.canvas.circle((cx, y), 7.5, if hovered { t.raised } else { t.surface });
+                }
+            }
+            Shape::Primary(text) => {
+                self.canvas.rounded_rect(area, area.h / 2., t.accent, if hovered { 0.85 } else { 1. });
+                self.label(text, (middle, y), 12., t.on_accent, Align::Center);
+            }
+            Shape::Address(text, size) => {
+                self.label(text, (area.x, y), bold(*size), t.on_tint, Align::Left);
+            }
+            Shape::Provider(country, text) => {
+                self.flag(*country, (area.x, y));
+                let pad = if country.is_some() { FLAG.0 + 9. } else { 0. };
+                let label = self.canvas.elide(text, 12., area.w - pad);
+                self.label(&label, (area.x + pad, y), 12., t.muted, Align::Left);
+            }
             Shape::Field(text, active) => {
                 if *active {
                     let ring = Rect::new(area.x - 1.5, area.y - 1.5, area.w + 3.0, area.h + 3.0);

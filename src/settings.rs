@@ -13,6 +13,7 @@ use std::{fs, io};
 pub const INTERVALS: [u32; 4] = [500, 1000, 2000, 5000];
 /// Minutes that the chart covers.
 pub const SPANS: [u32; 4] = [1, 2, 5, 10];
+pub const MAX_SMALL_ROWS: u8 = 20;
 /// Bytes within an hour that are worth an alert.
 pub const HEAVY_USE: [u64; 4] = [500_000_000, 1_000_000_000, 2_000_000_000, 5_000_000_000];
 
@@ -51,6 +52,9 @@ pub struct Settings {
     pub interval: u32,
     /// One of `SPANS`.
     pub span: u32,
+    pub history_days: u8,
+    pub active_only: bool,
+    pub pinned: std::collections::BTreeSet<String>,
     /// Speeds in bits per second.
     pub bits: bool,
     /// Whether to ask the DNS server for the names of addresses.
@@ -59,6 +63,10 @@ pub struct Settings {
     pub alerts: Rules,
     /// Whether the window is the small one that stays on top.
     pub small_window: bool,
+    pub small_rows: u8,
+    /// Keep the selection when switching back to the busiest apps.
+    pub small_custom: bool,
+    pub small_apps: Vec<String>,
     /// Whether AI assistants of this user may ask the app.
     pub assistants: bool,
     /// Whether to ask GitHub for the newest version.
@@ -77,11 +85,17 @@ impl Default for Settings {
             menu_bar_speeds: true,
             interval: 1000,
             span: 2,
+            history_days: 0,
+            active_only: false,
+            pinned: Default::default(),
             bits: false,
             site_names: false,
             limit: None,
             alerts: Rules::default(),
             small_window: false,
+            small_rows: 3,
+            small_custom: false,
+            small_apps: Vec::new(),
             assistants: false,
             new_versions: false,
         }
@@ -107,6 +121,14 @@ impl Settings {
                 "menu_bar_speeds" => this.menu_bar_speeds = value != "no",
                 "interval_ms" => this.interval = one_of(&INTERVALS, value, this.interval),
                 "chart_minutes" => this.span = one_of(&SPANS, value, this.span),
+                "history_days" => {
+                    this.history_days = value.parse().ok().filter(|d| matches!(d, 1 | 7 | 30)).unwrap_or(0)
+                }
+                "active_only" => this.active_only = value == "yes",
+                "pin" if !value.is_empty() => {
+                    this.pinned.insert(value.to_owned());
+                }
+                "alert_behavior" => this.alerts.behavior = value == "yes",
                 "bits_per_second" => this.bits = value == "yes",
                 "look_up_site_names" => this.site_names = value == "yes",
                 "limit_bytes" => limit.bytes = value.parse().unwrap_or(0),
@@ -130,12 +152,26 @@ impl Settings {
                 "alert_calls" => this.alerts.calls = value == "yes",
                 "alert_new_countries" => this.alerts.new_countries = value == "yes",
                 "small_window" => this.small_window = value == "yes",
+                "small_rows" => {
+                    if let Ok(rows @ 1..=MAX_SMALL_ROWS) = value.parse() {
+                        this.small_rows = rows;
+                    }
+                }
+                "small_custom" => this.small_custom = value == "yes",
+                "small_app"
+                    if !value.is_empty()
+                        && this.small_apps.len() < usize::from(MAX_SMALL_ROWS)
+                        && !this.small_apps.iter().any(|app| app == value) =>
+                {
+                    this.small_apps.push(value.to_owned());
+                }
                 "answer_assistants" => this.assistants = value == "yes",
                 "look_for_new_versions" => this.new_versions = value == "yes",
                 _ => {}
             }
         }
         this.limit = (limit.bytes > 0).then_some(limit);
+        this.small_custom &= !this.small_apps.is_empty();
         this
     }
 
@@ -154,6 +190,9 @@ impl Settings {
         add("menu_bar_speeds", yes(self.menu_bar_speeds));
         add("interval_ms", &self.interval.to_string());
         add("chart_minutes", &self.span.to_string());
+        add("history_days", &self.history_days.to_string());
+        add("active_only", yes(self.active_only));
+        add("alert_behavior", yes(self.alerts.behavior));
         add("bits_per_second", yes(self.bits));
         add("look_up_site_names", yes(self.site_names));
         if let Some(limit) = self.limit {
@@ -167,6 +206,9 @@ impl Settings {
             add("alert_heavy_use", &bytes.to_string());
         }
         let one_line = |app: &str| app.chars().filter(|c| !c.is_control()).collect::<String>();
+        for app in &self.pinned {
+            add("pin", &one_line(app));
+        }
         for (app, bytes) in &self.alerts.app_limits {
             add("app_limit", &format!("{bytes} {}", one_line(app)));
         }
@@ -177,6 +219,11 @@ impl Settings {
         add("alert_calls", yes(self.alerts.calls));
         add("alert_new_countries", yes(self.alerts.new_countries));
         add("small_window", yes(self.small_window));
+        add("small_rows", &self.small_rows.to_string());
+        add("small_custom", yes(self.small_custom));
+        for app in &self.small_apps {
+            add("small_app", &one_line(app));
+        }
         add("answer_assistants", yes(self.assistants));
         add("look_for_new_versions", yes(self.new_versions));
         out
@@ -250,11 +297,15 @@ mod tests {
             menu_bar_speeds: false,
             interval: 5000,
             span: 10,
+            history_days: 7,
+            active_only: true,
+            pinned: ["Some = App".into()].into(),
             bits: true,
             site_names: true,
             limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31), metered_only: true }),
             alerts: Rules {
                 new_apps: true,
+                behavior: true,
                 long_uploads: true,
                 heavy_use: Some(HEAVY_USE[1]),
                 app_limits: [("Some = App".to_owned(), 5), ("b".to_owned(), 6)].into(),
@@ -264,6 +315,9 @@ mod tests {
                 new_countries: true,
             },
             small_window: true,
+            small_rows: 7,
+            small_custom: true,
+            small_apps: vec!["Some = App".into(), "Mail".into()],
             assistants: true,
             new_versions: true,
         };

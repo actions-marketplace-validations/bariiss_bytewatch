@@ -516,6 +516,7 @@ unsafe fn main_menu(texts: &Texts) -> Id {
         add_item(edit, texts.copy, Some(c"copy:"), "c");
         add_item(edit, texts.paste, Some(c"paste:"), "v");
         add_item(edit, texts.find, Some(c"find:"), "f");
+        add_item(edit, texts.commands, Some(c"commands:"), "k");
         let window = new_menu(texts.window);
         add_item(window, texts.small_window, Some(c"switchSize:"), "t");
         add_item(window, texts.minimize, Some(c"performMiniaturize:"), "m");
@@ -668,6 +669,7 @@ fn view_class() -> Id {
         // The invisible title bar would keep the clicks on our first row to itself.
         add(c"mouseDownCanMoveWindow", always_no as *const c_void, c"c@:");
         add(c"mouseDown:", mouse_down as *const c_void, c"v@:@");
+        add(c"mouseUp:", mouse_up as *const c_void, c"v@:@");
         add(c"rightMouseDown:", right_mouse_down as *const c_void, c"v@:@");
         add(c"mouseMoved:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseDragged:", mouse_moved as *const c_void, c"v@:@");
@@ -676,6 +678,7 @@ fn view_class() -> Id {
         add(c"copy:", copy as *const c_void, c"v@:@");
         add(c"paste:", paste as *const c_void, c"v@:@");
         add(c"find:", find as *const c_void, c"v@:@");
+        add(c"commands:", commands as *const c_void, c"v@:@");
         add(c"keyDown:", key_down as *const c_void, c"v@:@");
         objc_registerClassPair(class);
         class
@@ -942,6 +945,22 @@ fn dispatch(view: Id, event: Event) {
             redraw(view);
             move_window();
         }
+        Response::ResizeSmall => {
+            let Some(objects) = OBJECTS.get() else { return };
+            let Some((width, height)) = app().as_ref().map(App::small_size) else { return };
+            let window = objects.window;
+            // SAFETY: main thread, live NSWindow. Its full-size content view
+            // fills the frame. AppKit uses a bottom-left origin.
+            unsafe {
+                let mut frame = rect_of(window, c"frame");
+                let size = Point { x: width.into(), y: height.into() };
+                frame.origin.y += frame.size.y - size.y;
+                frame.size = size;
+                send!(window, c"setContentMinSize:", size => Point; ());
+                send!(window, c"setFrame:display:", frame => RectF, 1 => i8; ());
+            }
+            redraw(view);
+        }
         Response::OpenWebsite => open_address(WEBSITE),
         Response::OpenDownload => open_address(DOWNLOAD),
         Response::Copy | Response::ShowInFolder => {
@@ -1017,6 +1036,10 @@ extern "C" fn mouse_down(view: Id, selector: Sel, event: Id) {
     dispatch(view, Event::Click(x, y));
 }
 
+extern "C" fn mouse_up(view: Id, _: Sel, event: Id) {
+    dispatch(view, Event::Release(position(view, event).0));
+}
+
 extern "C" fn right_mouse_down(view: Id, _: Sel, event: Id) {
     let (x, y) = position(view, event);
     dispatch(view, Event::RightClick(x, y));
@@ -1051,6 +1074,7 @@ extern "C" fn key_down(view: Id, _: Sel, event: Id) {
         (send!(event, c"keyCode"; u16), send!(event, c"modifierFlags"; usize), text)
     };
     let key = match code {
+        40 if modifiers & COMMAND != 0 => Key::Commands,
         36 | 76 if modifiers & CONTROL != 0 => Key::Menu,
         36 | 76 => Key::Enter,
         48 => Key::Tab,
@@ -1095,6 +1119,10 @@ fn text_in(pasteboard: Id) -> Id {
 
 extern "C" fn copy(view: Id, _: Sel, _: Id) {
     dispatch(view, Event::Key(Key::Copy));
+}
+
+extern "C" fn commands(view: Id, _: Sel, _: Id) {
+    dispatch(view, Event::Key(Key::Commands));
 }
 
 extern "C" fn find(view: Id, _: Sel, _: Id) {

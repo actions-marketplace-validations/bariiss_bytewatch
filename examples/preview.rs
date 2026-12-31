@@ -4,6 +4,7 @@
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries networks call ways menu version remote
+//! zoom history events commands ip ip-start ip-button small-options small-selected small-empty idle
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -12,7 +13,7 @@ use bytewatch::origin::{Origin, Source};
 use bytewatch::platform;
 use bytewatch::quota::{Date, Moment};
 use bytewatch::settings::Folder;
-use bytewatch::ui::{App, Event, Group, Host, Key};
+use bytewatch::ui::{App, Event, Family, Group, Host, IpInfo, Key};
 use std::sync::Arc;
 
 fn main() {
@@ -35,8 +36,14 @@ fn main() {
     let settings = "limit_bytes = 50000000000\nlimit_renews = monthly 1\nkeep_running = yes\n\
         alert_new_apps = yes\nalert_long_uploads = yes\nalert_heavy_use = 2000000000\n\
         app_limit = 5000000000 Safari\napp_limit = 2000000000 Photos\n";
+    let settings = if view == "ip-button" { "" } else { settings };
     let more = match view.as_str() {
-        "small" => "small_window = yes\n",
+        "small" | "small-empty" => "small_window = yes\n",
+        "idle" => "active_only = yes\n",
+        "small-options" | "small-selected" => {
+            "small_window = yes\nsmall_rows = 5\nsmall_custom = yes\nsmall_app = Safari\nsmall_app = Photos\nsmall_app = Mail\nsmall_app = Xcode\nsmall_app = Music\n"
+        }
+        "history" => "history_days = 7\n",
         "version" => "look_for_new_versions = yes\n",
         _ => "",
     };
@@ -44,7 +51,7 @@ fn main() {
     let version = format!("newest = 99.0.0\nasked = {}\n", now().number());
     std::fs::write(folder.join(Folder::VERSION), version).expect("could not write");
     // New apps are not reported on the first day.
-    let used = if view == "alert" { 1_950_000_000u64 } else { 400_000_000 };
+    let used = if matches!(view.as_str(), "alert" | "events") { 1_950_000_000u64 } else { 400_000_000 };
     let alerts = format!(
         "learning_since = 1798243200\nday = 2026-12-26\nused = 3200000000 Safari\nused = {used} Photos\n"
     );
@@ -60,6 +67,13 @@ fn main() {
         open_at_login: |_| Some(true),
         has_status_item: true,
         newest: || None,
+        public_ip: |family| {
+            let (public, local) = match family {
+                Family::V4 => ("1.1.1.1", "192.168.1.42"),
+                Family::V6 => ("2606:4700:4700::1111", "fd00:1234::42"),
+            };
+            Some(IpInfo { public: public.parse().ok()?, local: local.parse().ok()? })
+        },
         update_command: "brew update && brew upgrade bytewatch",
         ..platform::host()
     };
@@ -159,8 +173,12 @@ fn main() {
             port,
         });
         let listeners = listeners.to_vec();
-        let reading = Reading { total, apps, complete: true, sites, listeners, ..Reading::default() };
+        let mut reading = Reading { total, apps, complete: true, sites, listeners, ..Reading::default() };
         if second == 124 {
+            if view == "idle" {
+                reading.apps.clear();
+                reading.total = Traffic::default();
+            }
             // The makers of the programs are found out in the background.
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -192,6 +210,13 @@ fn main() {
     if view == "about" || view == "version" {
         app.show_about();
     }
+    if matches!(view.as_str(), "small-options" | "small-empty") {
+        app.render(290, 198, 1., dark);
+        app.handle(Event::Click(if app.is_rtl() { 48. } else { 242. }, 19.));
+        if view == "small-empty" {
+            app.handle(Event::Click(if app.is_rtl() { 110. } else { 180. }, 26.));
+        }
+    }
     let page = matches!(view.as_str(), "settings" | "languages" | "limit" | "alerts");
     if page {
         app.handle(Event::Key(Key::Settings));
@@ -204,17 +229,42 @@ fn main() {
     if view == "languages" {
         let from_edge = width as f32 / 2.0 - 320.0_f32.min(width as f32 / 2.0 - 20.0) + 60.0;
         let x = if app.is_rtl() { from_edge } else { width as f32 - from_edge };
-        app.handle(Event::Click(x, 110.0));
+        app.handle(Event::Click(x, 146.0));
     }
-    if !page && view != "small" {
+    if !page && !view.starts_with("small") {
         app.handle(Event::PointerMoved(width as f32 * 0.62, 180.0));
     }
     if view == "menu" {
         app.render(width, height, 1.0, dark);
         let x = width as f32 * 0.3;
-        app.handle(Event::RightClick(x, height as f32 * 0.68));
+        let y = (height as f32 * 0.68).max(350.);
+        app.handle(Event::RightClick(x, y));
         let inside = if app.is_rtl() { x - 40.0 } else { x + 40.0 };
-        app.handle(Event::PointerMoved(inside, height as f32 * 0.68 + 45.0));
+        app.handle(Event::PointerMoved(inside, y + 45.0));
+    }
+    if view == "zoom" {
+        app.render(width, height, 1., dark);
+        app.handle(Event::Click(width as f32 * 0.46, 166.));
+        app.handle(Event::Release(width as f32 * 0.81));
+    }
+    if matches!(view.as_str(), "history" | "events" | "commands" | "ip" | "ip-start") {
+        app.render(width, height, 1., dark);
+        app.handle(Event::Key(Key::Commands));
+        if view != "commands" {
+            let steps = match view.as_str() {
+                "events" => 4,
+                "history" => 5,
+                _ => 6,
+            };
+            for _ in 0..steps {
+                app.handle(Event::Key(Key::Down));
+            }
+            app.handle(Event::Key(Key::Enter));
+            if view == "ip" {
+                app.handle(Event::Key(Key::Enter));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 
     let pixels = app.render(width * 2, height * 2, 2.0, dark);

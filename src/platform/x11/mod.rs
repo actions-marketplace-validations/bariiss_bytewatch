@@ -456,6 +456,7 @@ impl Window {
                         return Ok(Next::Wait);
                     }
                     0x66 if modifiers & CONTROL != 0 => Event::Key(Key::Find),
+                    0x6b if modifiers & CONTROL != 0 => Event::Key(Key::Commands),
                     0x2c if modifiers & CONTROL != 0 => Event::Key(Key::Settings),
                     0x74 if modifiers & CONTROL != 0 => Event::Key(Key::Small),
                     symbol => match character(symbol).filter(|_| modifiers & (CONTROL | ALT) == 0) {
@@ -465,6 +466,7 @@ impl Window {
                 }
             }
             (4, 1) => Event::Click(point().0, point().1),
+            (5, 1) => Event::Release(point().0),
             (4, 3) => Event::RightClick(point().0, point().1),
             (4, 4) => Event::Scroll(-56.0),
             (4, 5) => Event::Scroll(56.0),
@@ -519,6 +521,12 @@ impl Window {
         };
         Ok(match self.app.handle(event) {
             Response::Nothing => Next::Wait,
+            Response::ResizeSmall => {
+                self.set_size_limits()?;
+                let (_, height) = self.pixels(self.app.small_size());
+                self.x.configure(self.window, [None, None, None, Some(height.into())])?;
+                Next::Redraw
+            }
             Response::MoveWindow => {
                 self.move_window((u16_at(&head, 20).cast_signed(), u16_at(&head, 22).cast_signed()))?;
                 Next::Wait
