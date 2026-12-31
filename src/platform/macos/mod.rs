@@ -12,6 +12,7 @@ use crate::collect;
 use crate::gfx::{DrawText, Image};
 use crate::i18n::{Texts, fill};
 use crate::platform::HIDDEN;
+use crate::ui::quick_panel::{MENU_WIDTH, Panel};
 use crate::ui::{App, DEFAULT_SIZE, DOWNLOAD, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::DropGuard;
@@ -665,6 +666,7 @@ fn view_class() -> Id {
         add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
         add(c"menuWillOpen:", status_menu_opens as *const c_void, c"v@:@");
         add(c"menuDidClose:", status_menu_closes as *const c_void, c"v@:@");
+        add(c"panelIp:", panel_ip as *const c_void, c"v@:@");
         add(c"windowDidExitFullScreen:", left_full_screen as *const c_void, c"v@:@");
         add(c"openWindow:", open_window as *const c_void, c"v@:@");
         add(c"showFull:", show_full as *const c_void, c"v@:@");
@@ -707,7 +709,11 @@ extern "C" fn always_no(_: Id, _: Sel) -> i8 {
 extern "C" fn redraw_on_main(_: Id) {
     const SCALE: f32 = 2.0;
     let Some(objects) = OBJECTS.get() else { return };
-    redraw(objects.view);
+    // A closed window is ordered out. open_window requests a fresh frame.
+    // SAFETY: on the main thread with the retained NSWindow.
+    if unsafe { send!(objects.window, c"isVisible"; i8) } != 0 {
+        redraw(objects.view);
+    }
     if objects.status_button.is_null() {
         return;
     }
@@ -718,8 +724,16 @@ extern "C" fn redraw_on_main(_: Id) {
         let image = ns_image(&speeds, speeds.width as f64 / f64::from(SCALE));
         // A template follows the color of the menu bar.
         send!(image, c"setTemplate:", 1 => i8; ());
-        send!(objects.status_button, c"setImage:", image => Id; ());
-        if STATUS_MENU_IS_OPEN.load(Ordering::Relaxed) {
+        let tracking = STATUS_MENU_IS_OPEN.load(Ordering::Relaxed);
+        let current = send!(objects.status_button, c"image"; Id);
+        // A newly visible quota badge also moves the anchor of the open menu.
+        if !tracking
+            || current.is_null()
+            || send!(current, c"size"; Point).x == send!(image, c"size"; Point).x
+        {
+            send!(objects.status_button, c"setImage:", image => Id; ());
+        }
+        if tracking {
             refresh_status_menu(objects);
         }
         objc_autoreleasePoolPop(pool);
@@ -745,6 +759,7 @@ extern "C" fn window_closes(_: Id, _: Sel, _: Id) {
     }
     if let Some(app) = app().as_mut() {
         app.stop_monitors();
+        app.release_window_frame();
     }
     let stays = app().as_ref().is_some_and(App::keeps_running);
     // SAFETY: called on the main thread.
@@ -770,7 +785,7 @@ extern "C" fn reopen(view: Id, selector: Sel, sender: Id, _: i8) -> i8 {
 
 extern "C" fn show_full(view: Id, selector: Sel, sender: Id) {
     if let Some(app) = app().as_mut() {
-        app.show_small(false);
+        app.show_panel_details();
     }
     open_window(view, selector, sender);
 }
@@ -794,8 +809,9 @@ extern "C" fn show_about(view: Id, selector: Sel, sender: Id) {
 }
 
 extern "C" fn show_settings(view: Id, selector: Sel, sender: Id) {
-    if let Some(app) = app().as_mut() {
-        app.show_settings();
+    let response = app().as_mut().map(App::show_native_settings);
+    if response == Some(Response::SettingsChanged) {
+        apply_settings();
     }
     open_window(view, selector, sender);
 }
@@ -834,6 +850,34 @@ fn show_in_folder(path: &str) {
     }
 }
 
+fn history_path(filename: &str) -> std::io::Result<Option<PathBuf>> {
+    use std::ffi::OsStr;
+    use std::io::Error;
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: main thread with no app lock held during the nested event loop.
+    // The selected file URL owns the path, copied before the pool drains.
+    unsafe {
+        let panel = send!(class(c"NSSavePanel"), c"savePanel"; Id);
+        if panel.is_null() {
+            return Err(Error::other("save panel unavailable"));
+        }
+        send!(panel, c"setNameFieldStringValue:", string(filename) => Id; ());
+        send!(panel, c"setCanCreateDirectories:", 1 => i8; ());
+        match send!(panel, c"runModal"; isize) {
+            0 => return Ok(None),
+            1 => {}
+            _ => return Err(Error::other("save panel failed")),
+        }
+        let url = send!(panel, c"URL"; Id);
+        let path = send!(url, c"fileSystemRepresentation"; *const c_char);
+        if path.is_null() {
+            return Err(Error::other("invalid file URL"));
+        }
+        Ok(Some(OsStr::from_bytes(CStr::from_ptr(path).to_bytes()).into()))
+    }
+}
+
 const PLAIN_TEXT: &str = "public.utf8-plain-text";
 
 fn clipboard() -> Id {
@@ -850,10 +894,17 @@ fn copy_text(pasteboard: Id, text: &str) -> bool {
 }
 
 static STATUS_MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
-/// Apps in the menu, which come right after the heading, and whether the data limit
-/// comes after them.
-static LISTED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static LIMIT_IS_LISTED: AtomicBool = AtomicBool::new(false);
+/// Which rows were inserted before the permanent menu actions.
+#[derive(Default, Clone)]
+struct Listed {
+    apps: Vec<String>,
+    panel_height: Option<usize>,
+    heading: bool,
+    limit: bool,
+    copies: [Option<std::net::IpAddr>; 2],
+}
+
+static LISTED: Mutex<Option<Listed>> = Mutex::new(None);
 
 extern "C" fn status_menu_opens(_: Id, _: Sel, _: Id) {
     STATUS_MENU_IS_OPEN.store(true, Ordering::Relaxed);
@@ -863,75 +914,142 @@ extern "C" fn status_menu_closes(_: Id, _: Sel, _: Id) {
     STATUS_MENU_IS_OPEN.store(false, Ordering::Relaxed);
 }
 
-/// What changes in the menu: the texts of the app, its heading, the apps and the limit.
-/// Of the apps in `kept`, as many stay as it takes to not get fewer.
-fn status_menu_lines(kept: &[String]) -> Option<(&'static Texts, &'static str, Vec<String>, Option<String>)> {
-    const LISTED: usize = 5;
-    let app = app();
-    let app = app.as_ref()?;
-    let (texts, mut apps) = (app.texts(), app.busiest(LISTED));
-    let heading = if apps.is_empty() { texts.nothing_uses_network } else { texts.using_network_now };
-    let busy = apps.len();
-    for name in kept {
-        if apps.len() < kept.len() && !apps[..busy].contains(name) {
-            apps.push(name.clone());
-        }
+extern "C" fn panel_ip(view: Id, selector: Sel, sender: Id) {
+    // SAFETY: only the status menu items below send this action.
+    let index = unsafe { send!(sender, c"tag"; isize) }.cast_unsigned();
+    let shown = LISTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|listed| listed.copies.get(index).copied().flatten());
+    let cached = app().as_ref().and_then(|app| app.panel_ip(index));
+    if let Some((ip, _)) = cached
+        && Some(ip) == shown
+        && copy_text(clipboard(), &ip.to_string())
+    {
+        return;
     }
-    let lines = apps.iter().map(|name| app.app_line(name)).collect();
-    *LISTED_APPS.lock().unwrap_or_else(PoisonError::into_inner) = apps;
-    Some((texts, heading, lines, app.limit_summary()))
+    // Missing or expired result: offer the explicit check, without starting it.
+    if let Some(app) = app().as_mut() {
+        app.show_panel_ip();
+    }
+    open_window(view, selector, sender);
 }
 
-/// Shows new speeds while the menu is open. Items stay the same and never get fewer, so
-/// the pointer does not suddenly point at another one.
-fn refresh_status_menu(objects: &Objects) {
-    let kept = LISTED_APPS.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let Some((_, heading, apps, limit)) = status_menu_lines(&kept) else { return };
-    let menu = objects.status_menu;
-    if limit.is_some() != LIMIT_IS_LISTED.load(Ordering::Relaxed) {
-        return fill_status_menu(objects.view, null(), menu);
-    }
-    // SAFETY: called on the main thread; the menu lives as long as the process, and all
-    // positions are inside of it because the heading and the kept apps are its start.
+fn update_panel(item: Id, panel: &Panel) {
+    let size = Point { x: panel.image.width as f64 / 2., y: panel.image.height as f64 / 2. };
+    // SAFETY: the menu item retains its image view and the view retains its image.
+    // `item` is the first item of this menu, only updated on the main thread.
     unsafe {
-        // The menu must not become narrower and wider again with every speed.
-        let size = send!(menu, c"size"; Point);
-        send!(menu, c"setMinimumWidth:", size.x => f64; ());
-        for _ in kept.len()..apps.len() {
-            let action = sel_registerName(c"showFull:".as_ptr());
-            let item = send!(menu, c"insertItemWithTitle:action:keyEquivalent:atIndex:",
-                string("") => Id, action => Sel, string("") => Id, 1 => isize; Id);
-            send!(item, c"setTarget:", objects.view => Id; ());
+        let mut view = send!(item, c"view"; Id);
+        if view.is_null() {
+            let frame = RectF { origin: Point::default(), size };
+            let allocated = send!(class(c"NSImageView"), c"alloc"; Id);
+            view = send!(allocated, c"initWithFrame:", frame => RectF; Id);
+            send!(item, c"setView:", view => Id; ());
+            send!(view, c"release"; ());
         }
-        let app_lines = apps.iter().zip(1..).map(|(app, index)| (index, app.as_str()));
-        let after_apps = apps.len().cast_signed() + 2;
-        let limit = limit.as_deref().map(|limit| (after_apps, limit));
-        for (index, title) in [(0, heading)].into_iter().chain(app_lines).chain(limit) {
-            let item = send!(menu, c"itemAtIndex:", index => isize; Id);
-            send!(item, c"setTitle:", string(title) => Id; ());
+        send!(view, c"setImage:", ns_image(&panel.image, size.x) => Id; ());
+        send!(view, c"setAccessibilityLabel:", string(&panel.label) => Id; ());
+    }
+}
+
+/// During tracking, change only the contents of existing rows. AppKit can
+/// call menuNeedsUpdate: repeatedly before a click has been delivered.
+fn refresh_status_menu(objects: &Objects) {
+    let Some(kept) = LISTED.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
+    let dark = is_dark(objects.view);
+    let Some(lines) = app().as_mut().map(|a| a.status_menu(Some(&kept.apps), dark)) else { return };
+    if lines.panel.as_ref().map(|p| p.image.height) != kept.panel_height
+        || lines.heading.is_some() != kept.heading
+        || lines.limit.is_some() != kept.limit
+        || lines.apps.len() != kept.apps.len()
+    {
+        return; // Defer structural changes to the next opening.
+    }
+    // SAFETY: only fill_status_menu creates the rows, in this order. It
+    // never mutates the structure during tracking.
+    unsafe {
+        let at = |index: isize| send!(objects.status_menu, c"itemAtIndex:", index => isize; Id);
+        let mut index = 0;
+        if let Some(panel) = &lines.panel {
+            update_panel(at(index), panel);
+            index += 1;
+        }
+        if let Some(heading) = &lines.heading {
+            if lines.apps.is_empty() {
+                send!(at(index), c"setTitle:", string(heading) => Id; ());
+            }
+            index += 1;
+            for (_, title) in &lines.apps {
+                send!(at(index), c"setTitle:", string(title) => Id; ());
+                index += 1;
+            }
+            index += 1; // separator
+        }
+        if let Some(limit) = &lines.limit {
+            send!(at(index), c"setTitle:", string(limit) => Id; ());
         }
     }
 }
 
-/// Builds the menu of the menu bar item each time it opens.
+/// Take one snapshot per opening, including the empty state and IP shortcuts.
 extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
-    let Some((texts, heading, busiest, limit)) = status_menu_lines(&[]) else { return };
-    LIMIT_IS_LISTED.store(limit.is_some(), Ordering::Relaxed);
+    if STATUS_MENU_IS_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let dark = is_dark(view);
+    let Some((lines, copies)) = app().as_mut().map(|a| {
+        let lines = a.status_menu(None, dark);
+        let copies: [_; 2] = std::array::from_fn(|i| a.panel_ip(i));
+        (lines, copies)
+    }) else {
+        return;
+    };
+    let listed = Listed {
+        apps: lines.apps.iter().map(|(name, _)| name.clone()).collect(),
+        panel_height: lines.panel.as_ref().map(|p| p.image.height),
+        heading: lines.heading.is_some(),
+        limit: lines.limit.is_some(),
+        copies: copies.each_ref().map(|entry| entry.as_ref().map(|(address, _)| *address)),
+    };
+    *LISTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(listed);
+    let texts = lines.texts;
     // SAFETY: `menu` is the live menu that is about to open.
     unsafe {
         send!(menu, c"removeAllItems"; ());
-        send!(menu, c"setMinimumWidth:", 0.0 => f64; ());
+        send!(menu, c"setMinimumWidth:", f64::from(MENU_WIDTH) => f64; ());
     }
-    add_item(menu, heading, None, "");
+    if let Some(panel) = &lines.panel {
+        update_panel(add_item(menu, texts.quick_panel, None, ""), panel);
+    }
     let open = Some(c"showFull:");
     let settings = Some(c"showSettings:");
-    let mut items: Vec<Id> = busiest.iter().map(|app| add_item(menu, app, open, "")).collect();
-    add_separator(menu);
-    if let Some(limit) = limit {
+    let mut items = Vec::new();
+    if let Some(heading) = lines.heading {
+        add_item(menu, &heading, None, "");
+        items.extend(lines.apps.iter().map(|(_, title)| add_item(menu, title, open, "")));
+        add_separator(menu);
+    }
+    if let Some(limit) = lines.limit {
         items.push(add_item(menu, &limit, settings, ""));
         add_separator(menu);
     }
-    items.push(add_item(menu, &fill(texts.open, &[TITLE]), open, ""));
+    if lines.ip {
+        let mut add_ip = |title: &str, index: isize| {
+            let item = add_item(menu, title, Some(c"panelIp:"), "");
+            // SAFETY: `item` is a live NSMenuItem. Only the family index is stored.
+            unsafe { send!(item, c"setTag:", index => isize; ()) };
+            items.push(item);
+        };
+        for (index, cached) in copies.into_iter().enumerate() {
+            if let Some((_, title)) = cached {
+                add_ip(&title, index.cast_signed());
+            }
+        }
+        add_ip(&format!("{}…", texts.my_ip), 2);
+    }
+    items.push(add_item(menu, texts.panel_details, open, ""));
     items.push(add_item(menu, texts.small_window, Some(c"showSmall:"), ""));
     items.push(add_item(menu, &format!("{}…", texts.settings), settings, ","));
     items.push(add_item(menu, &fill(texts.about, &[TITLE]), Some(c"showAbout:"), ""));
@@ -984,6 +1102,13 @@ fn dispatch(view: Id, event: Event) {
         }
         Response::OpenWebsite => open_address(WEBSITE),
         Response::OpenDownload => open_address(DOWNLOAD),
+        Response::SaveHistory(filename, id) => {
+            let path = history_path(filename);
+            if let Some(app) = app().as_mut() {
+                app.history_destination(id, path);
+            }
+            redraw(view);
+        }
         Response::Copy | Response::ShowInFolder => {
             let subject = app().as_ref().map_or_default(|app| app.subject().to_owned());
             if response == Response::Copy {
