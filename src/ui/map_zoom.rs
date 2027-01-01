@@ -158,7 +158,7 @@ impl App {
             && self.menu.is_none()
     }
 
-    fn on_map(&self, at: Point) -> bool {
+    pub(super) fn on_map(&self, at: Point) -> bool {
         self.map_visible() && self.layout().plot.contains(at)
     }
 
@@ -197,6 +197,10 @@ impl App {
             Action::Reset => to = Zoom::default(),
         }
         self.animate_map(to);
+    }
+
+    pub(super) fn map_moving(&self) -> bool {
+        self.navigation.motion.is_some()
     }
 
     /// Native windows request one more paint only while the map needs it.
@@ -252,6 +256,7 @@ impl App {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn magnify_map(&mut self, x: f32, y: f32, ratio: f32) -> bool {
+        self.transition.dirty = true;
         if self.map_drag.is_some() {
             return false;
         }
