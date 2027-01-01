@@ -23,7 +23,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: github/codeql-action/init@v4
         with:
           languages: actions
@@ -58,7 +58,7 @@ jobs:
       # Otherwise a pull request only shows problems in the lines that it changes.
       CODEQL_ACTION_DIFF_INFORMED_QUERIES: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       # The scanner uses a Rust of its own that is too old for our Cargo.toml, unless
       # the project uses a nightly one. This is the first with all of Rust 1.101.
       - run: |
